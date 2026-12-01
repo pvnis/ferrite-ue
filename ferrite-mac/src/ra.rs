@@ -283,22 +283,42 @@ pub struct RaProcedure {
 
 impl RaProcedure {
     pub fn new(cfg: &crate::RachConfig, numerology: ferrite_common::Numerology, seed: u64) -> Self {
-        Self {
+        let mut ra = Self {
             state: Fsm::new(RaState::Idle),
             preamble_tx_counter: 1,
             preamble_power_ramping_counter: 1,
-            preamble_trans_max: cfg.preamble_trans_max,
-            power_ramping_step_db: cfg.power_ramping_step_db,
-            ra_response_window_slots: cfg.ra_response_window_slots,
-            contention_resolution_slots: (cfg.contention_resolution_ms
-                * numerology.slots_per_subframe())
-            .max(1),
-            nof_cb_preambles: cfg.nof_cb_preambles.max(1),
+            preamble_trans_max: 0,
+            power_ramping_step_db: 0,
+            ra_response_window_slots: 0,
+            contention_resolution_slots: 1,
+            nof_cb_preambles: 1,
             msg3_ccch: None,
             crnti_ra: None,
             backoff_ms: 0,
             rng: seed | 1,
-        }
+        };
+        ra.configure(cfg, numerology);
+        ra
+    }
+
+    /// Take the RACH parameters from `cfg` (SIB1's `RACH-ConfigCommon` once
+    /// it is known), keeping the procedure state and counters.
+    ///
+    /// The preamble is drawn from the contention-based preambles of one SSB
+    /// (TS 38.321 §5.1.2): `CB-PreamblesPerSSB`, or `numberOfRA-PreamblesGroupA`
+    /// of them when group B is configured, never more than
+    /// `totalNumberOfRA-Preambles`.
+    pub fn configure(&mut self, cfg: &crate::RachConfig, numerology: ferrite_common::Numerology) {
+        self.preamble_trans_max = cfg.preamble_trans_max;
+        self.power_ramping_step_db = cfg.power_ramping_step_db;
+        self.ra_response_window_slots = cfg.ra_response_window_slots;
+        self.contention_resolution_slots =
+            (cfg.contention_resolution_ms * numerology.slots_per_subframe()).max(1);
+        self.nof_cb_preambles = cfg
+            .nof_cb_preambles
+            .min(cfg.cb_preambles_per_ssb)
+            .min(cfg.prach.total_preambles)
+            .max(1);
     }
 
     fn next_random(&mut self) -> u64 {
@@ -617,6 +637,52 @@ mod tests {
                 power_ramping_step_db: 4,
             },
         }
+    }
+
+    /// The draw stays within the contention-based preambles of one SSB:
+    /// `totalNumberOfRA-Preambles`, `CB-PreamblesPerSSB` and group A each
+    /// bound it.
+    #[test]
+    fn preamble_draw_bounded_by_configured_counts() {
+        let now = SlotPoint::new(Numerology::KHZ30, 0, 0);
+        for (total, per_ssb, group_a, bound) in [
+            (40, 40, 40, 40),
+            (40, 64, 40, 40),
+            (64, 24, 64, 24),
+            (52, 48, 12, 12),
+        ] {
+            let mut c = cfg();
+            c.preamble_trans_max = 200;
+            c.prach.total_preambles = total;
+            c.cb_preambles_per_ssb = per_ssb;
+            c.nof_cb_preambles = group_a;
+            let mut ra = RaProcedure::new(&c, Numerology::KHZ30, 3);
+            assert_eq!(ra.nof_cb_preambles, bound);
+            let occ = |s: SlotPoint| c.prach.occasions_in_slot(s);
+            for _ in 0..200 {
+                ra.state = Fsm::new(RaState::SelectResource { not_before: now });
+                let a = ra.on_slot(now, 3, &occ);
+                let Some(RaAction::SendPreamble { preamble, .. }) = a.first() else {
+                    panic!("{a:?}")
+                };
+                assert!(*preamble < bound, "preamble {preamble} with bound {bound}");
+            }
+        }
+    }
+
+    /// `configure` swaps in the cell's parameters without restarting the
+    /// procedure.
+    #[test]
+    fn configure_keeps_counters() {
+        let mut ra = RaProcedure::new(&cfg(), Numerology::KHZ30, 3);
+        ra.preamble_tx_counter = 4;
+        let mut c = cfg();
+        c.prach.total_preambles = 40;
+        c.ra_response_window_slots = 40;
+        ra.configure(&c, Numerology::KHZ30);
+        assert_eq!(ra.nof_cb_preambles, 40);
+        assert_eq!(ra.ra_response_window_slots, 40);
+        assert_eq!(ra.preamble_tx_counter, 4);
     }
 
     #[test]

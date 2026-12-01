@@ -663,3 +663,59 @@ fn bwp_inactivity_timer_and_switch_requests() {
     assert_eq!(mac.ra_fsm_stats().violations, 0);
     assert_eq!(mac.fsm_stats().violations, 0);
 }
+
+/// The cell's SIB1 allows 40 preambles (`totalNumberOfRA-Preambles` 40,
+/// `CB-PreamblesPerSSB` 40). The entity is created from a 64-preamble
+/// placeholder before SIB1 and reconfigured with the cell's RACH config: every
+/// attempt must use a preamble below 40, which is all the gNB looks for.
+#[test]
+fn preambles_stay_within_sib1_total_after_reconfigure() {
+    let mut mac = MacEntity::new(config());
+    let mut sib1 = config();
+    sib1.rach.preamble_trans_max = 200;
+    sib1.rach.nof_cb_preambles = 40;
+    sib1.rach.cb_preambles_per_ssb = 40;
+    sib1.rach.prach.total_preambles = 40;
+    mac.reconfigure(sib1);
+    let mut up = FakeUpper {
+        pending: Vec::new(),
+        rx: Vec::new(),
+    };
+    mac.start_ra([0x1f, 0xaa, 0xbb, 0xcc, 0xdd, 0x06]);
+    let mut preambles = Vec::new();
+    for n in 0..4000 {
+        for m in step(
+            &mut mac,
+            &mut up,
+            PhyToMac::Slot(SlotIndication { slot: slot(n) }),
+        ) {
+            if let MacToPhy::UlTti(req) = m {
+                for p in req.pdus {
+                    if let UlTtiPdu::Prach {
+                        occasion, preamble, ..
+                    } = p
+                    {
+                        preambles.push(preamble);
+                        // Sent; no RAR follows, so the window expires and
+                        // the MAC selects a new preamble.
+                        step(
+                            &mut mac,
+                            &mut up,
+                            PhyToMac::Rach(RachIndication {
+                                slot: occasion.slot,
+                                ra_rnti: occasion.ra_rnti,
+                                preamble,
+                            }),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        preambles.iter().all(|&p| p < 40),
+        "preamble outside the 40 configured: {preambles:?}"
+    );
+    // preambleTransMax from the reconfiguration (200), not the placeholder's.
+    assert!(preambles.len() >= 30, "only {} attempts", preambles.len());
+}

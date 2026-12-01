@@ -218,6 +218,11 @@ impl MacEntity {
         if cfg.drx != self.cfg.drx {
             self.drx.configure(cfg.drx);
         }
+        // The RA procedure is built from the placeholder before SIB1; without
+        // this it kept the placeholder's 64 preambles and timers.
+        if cfg.rach != self.cfg.rach || cfg.numerology != self.cfg.numerology {
+            self.ra.configure(&cfg.rach, cfg.numerology);
+        }
         // §5.15: the bwp-InactivityTimer runs while a non-default BWP is active.
         self.bwp_inactivity_until = None;
         self.bwp_timer_arm =
