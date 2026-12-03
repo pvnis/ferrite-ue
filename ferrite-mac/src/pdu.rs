@@ -20,11 +20,47 @@ pub enum DlSubPdu {
     ContentionResolution([u8; 6]),
     DrxCommand,
     LongDrxCommand,
+    /// TCI States Activation/Deactivation for UE-specific PDSCH (§6.1.3.14).
+    TciStatesActivation(TciStatesActivation),
     /// Any other CE, kept for diagnostics.
     Other {
         lcid: u8,
         payload: Vec<u8>,
     },
+}
+
+/// TCI States Activation/Deactivation for UE-specific PDSCH MAC CE
+/// (TS 38.321 §6.1.3.14): `R | Serving Cell ID (5) | BWP ID (2)`, then one
+/// bit `T_i` per TCI-StateId `i` (octet `j` holds `T_8j+7 .. T_8j`, MSB
+/// first).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TciStatesActivation {
+    pub serving_cell_id: u8,
+    pub bwp_id: u8,
+    /// The activated TCI-StateIds in increasing order: entry `k` is the state
+    /// the DCI's TCI codepoint `k` names.
+    pub codepoints: Vec<u8>,
+}
+
+impl TciStatesActivation {
+    /// Decode the CE payload (after the subheader); `None` if empty.
+    pub fn parse(payload: &[u8]) -> Option<Self> {
+        let (&first, bitmap) = payload.split_first()?;
+        let codepoints = bitmap
+            .iter()
+            .enumerate()
+            .flat_map(|(j, &octet)| {
+                (0..8u8)
+                    .filter(move |i| octet & (1 << i) != 0)
+                    .map(move |i| u8::try_from(8 * j).unwrap_or(u8::MAX).saturating_add(i))
+            })
+            .collect();
+        Some(Self {
+            serving_cell_id: (first >> 2) & 0x1f,
+            bwp_id: first & 0x03,
+            codepoints,
+        })
+    }
 }
 
 /// Parse a DL-SCH MAC PDU (§6.1.2) into subPDUs. Stops at padding; tolerates a
@@ -114,7 +150,12 @@ pub fn parse_dl_pdu(pdu: &[u8]) -> Vec<DlSubPdu> {
                     l as usize
                 };
                 let Some(p) = pdu.get(i..i + len) else { break };
-                if lcid <= LCID_MAX_LCH {
+                let tci = (lcid == LCID_TCI_STATES_ACT_PDSCH)
+                    .then(|| TciStatesActivation::parse(p))
+                    .flatten();
+                if let Some(t) = tci {
+                    out.push(DlSubPdu::TciStatesActivation(t));
+                } else if lcid <= LCID_MAX_LCH {
                     out.push(DlSubPdu::Sdu {
                         lcid,
                         sdu: p.to_vec(),
@@ -303,6 +344,38 @@ pub fn plausible_dl_pdu(tb: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// OCUDU's CE activating TCI states 1 and 2 (codepoints 0 and 1), then
+    /// an SDU behind it: the CE's L field is honoured.
+    #[test]
+    fn parse_tci_states_activation() {
+        let pdu = [53, 2, 0x00, 0x06, 4, 1, 0xee, 63];
+        assert_eq!(
+            parse_dl_pdu(&pdu),
+            vec![
+                DlSubPdu::TciStatesActivation(TciStatesActivation {
+                    serving_cell_id: 0,
+                    bwp_id: 0,
+                    codepoints: vec![1, 2],
+                }),
+                DlSubPdu::Sdu {
+                    lcid: 4,
+                    sdu: vec![0xee],
+                },
+            ]
+        );
+        // Serving cell 3, BWP 1; states 0, 7 and 9 over two bitmap octets.
+        let t = TciStatesActivation::parse(&[(3 << 2) | 1, 0x81, 0x02]);
+        assert_eq!(
+            t,
+            Some(TciStatesActivation {
+                serving_cell_id: 3,
+                bwp_id: 1,
+                codepoints: vec![0, 7, 9],
+            })
+        );
+        assert_eq!(TciStatesActivation::parse(&[]), None);
+    }
 
     #[test]
     fn parse_con_res_ccch_ta_padding() {

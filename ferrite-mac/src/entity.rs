@@ -120,6 +120,9 @@ pub struct MacEntity {
     /// Rank and PMI from the latest multi-port CSI-RS measurement; a
     /// single-port (TRS) measurement updates the CQI but keeps these.
     csi_rank: Option<(u8, Pmi)>,
+    /// Activated PDSCH TCI states from the last TCI States Activation MAC CE
+    /// (§6.1.3.14): entry `k` is the TCI-StateId of DCI codepoint `k`.
+    tci_codepoints: Vec<u8>,
     /// Pending C-RNTI MAC CE for the next UL PDU (C-RNTI-based RA).
     crnti_ce_pending: bool,
     events: Vec<MacEvent>,
@@ -183,6 +186,7 @@ impl MacEntity {
             msg3_slot: None,
             latest_csi: None,
             csi_rank: None,
+            tci_codepoints: Vec::new(),
             crnti_ce_pending: false,
             events: Vec::new(),
             ra_start: None,
@@ -238,6 +242,12 @@ impl MacEntity {
                 self.bwp_inactivity_until = Some(now.add(u64::from(self.cfg.ms_to_slots(ms))));
             }
         }
+    }
+
+    /// Activated PDSCH TCI states (§6.1.3.14): entry `k` is the TCI-StateId
+    /// a DCI 1_1 TCI codepoint `k` names. Empty until the first activation.
+    pub fn tci_codepoints(&self) -> &[u8] {
+        &self.tci_codepoints
     }
 
     /// DRX state (diagnostics).
@@ -361,6 +371,7 @@ impl MacEntity {
         self.pending_pusch.clear();
         self.latest_csi = None;
         self.csi_rank = None;
+        self.tci_codepoints.clear();
         self.bsr.cancel();
         self.phr.reset();
         for s in &mut self.sr {
@@ -1164,6 +1175,15 @@ impl MacEntity {
                         }
                         DlSubPdu::DrxCommand => self.drx.on_drx_command(d.pdsch_slot, false),
                         DlSubPdu::LongDrxCommand => self.drx.on_drx_command(d.pdsch_slot, true),
+                        DlSubPdu::TciStatesActivation(t) => {
+                            log::info!(
+                                "TCI states activated for PDSCH (cell {}, BWP {}): codepoint → TCI-StateId {:?}",
+                                t.serving_cell_id,
+                                t.bwp_id,
+                                t.codepoints
+                            );
+                            self.tci_codepoints = t.codepoints;
+                        }
                         DlSubPdu::Other { .. } => {}
                     }
                 }
