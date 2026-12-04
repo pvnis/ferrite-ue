@@ -215,7 +215,7 @@ pub struct CsiEstimate {
 }
 
 /// Type I single-panel precoder `W` (TS 38.214 §5.2.2.2.1, codebook mode 1)
-/// for `rank` 1 or 2, one column (`P` port weights) per layer.
+/// for `rank` 1–4, one column (`P` port weights) per layer.
 ///
 /// * Two ports (Table 5.2.2.2.1-1): rank 1 `[1, φ_n]ᵀ/√2`, rank 2
 ///   `[[1, 1], [φ_n, −φ_n]]/2`, `φ_n = e^{jπn/2}`, `n = i2`.
@@ -225,6 +225,10 @@ pub struct CsiEstimate {
 ///   `[v_{l,m}; φ_n v_{l,m}]/√P` with `(l, m) = (i1,1, i1,2)`, rank 2
 ///   `[[v_{l,m}, v_{l',m'}]; [φ_n v_{l,m}, −φ_n v_{l',m'}]]/√(2P)` with
 ///   `(l', m') = (l + k1, m + k2)` from `i1,3` (Table 5.2.2.2.1-3).
+/// * Ranks 3 and 4 with fewer than 16 ports (Tables 5.2.2.2.1-7 / -8):
+///   layers on the beams `v_{l,m}, v_{l',m'}, v_{l,m}[, v_{l',m'}]` with
+///   polarisation `φ_n, φ_n, −φ_n[, −φ_n]`, `(k1, k2)` from Table
+///   5.2.2.2.1-4, scaled by `1/√(rank·P)` (OCUDU's `make_type1_sp_mode1`).
 pub fn type1_precoder(cb: Codebook, rank: u8, pmi: Pmi) -> Vec<Vec<Complex32>> {
     let phi = Complex32::from_polar(1.0, std::f32::consts::FRAC_PI_2 * f32::from(pmi.i2));
     let Some((n1, n2, o1, o2)) = cb.panel() else {
@@ -255,12 +259,22 @@ pub fn type1_precoder(cb: Codebook, rank: u8, pmi: Pmi) -> Vec<Vec<Complex32>> {
         w
     };
     let (l, m) = (usize::from(pmi.i11), usize::from(pmi.i12));
-    if rank >= 2 {
-        let scale = 1.0 / ((2 * p) as f32).sqrt();
-        let (k1, k2) = cb.rank2_offsets(pmi.i13);
-        vec![beam(l, m, phi, scale), beam(l + k1, m + k2, -phi, scale)]
-    } else {
-        vec![beam(l, m, phi, 1.0 / (p as f32).sqrt())]
+    let scale = 1.0 / ((usize::from(rank.max(1)) * p) as f32).sqrt();
+    match rank {
+        0 | 1 => vec![beam(l, m, phi, scale)],
+        2 => {
+            let (k1, k2) = cb.rank2_offsets(pmi.i13);
+            vec![beam(l, m, phi, scale), beam(l + k1, m + k2, -phi, scale)]
+        }
+        _ => {
+            let (k1, k2) = cb.rank34_offsets(pmi.i13);
+            let (a, b) = ((l, m), (l + k1, m + k2));
+            [(a, phi), (b, phi), (a, -phi), (b, -phi)]
+                .into_iter()
+                .take(usize::from(rank.min(4)))
+                .map(|((l, m), pol)| beam(l, m, pol, scale))
+                .collect()
+        }
     }
 }
 
@@ -337,11 +351,11 @@ pub fn csi_rs_port_channels(
 /// 38.211 §7.4.1.5.3). Per RB, antenna and CDM group the two port channels
 /// come from despreading `w_f = [+1, ±1]`; the noise variance is the RB-to-RB
 /// spread of every (antenna, port) estimate (capped at 40 dB SNR on a
-/// lossless channel). The rank-1 SINR is the MRC gain of the precoded
-/// channel, the rank-2 SINRs the per-layer post-MMSE values; the CQI maps
-/// the capacity-equivalent SINR of the chosen rank and PMI. `max_rank`
-/// caps the rank (`ri-Restriction`); so do the two receive antennas the
-/// estimate uses.
+/// lossless channel). The per-layer SINRs are the post-MMSE values of the
+/// precoded channel (the MRC gain at rank 1); the CQI maps the
+/// capacity-equivalent SINR of the chosen rank and PMI. `max_rank` caps the
+/// rank (`ri-Restriction`); so do the receive antennas (up to four) and the
+/// ports.
 pub fn measure_csi_rs_ports(
     grids: &[&[Complex32]],
     sc_to_bin: impl Fn(usize) -> usize,
@@ -358,7 +372,7 @@ pub fn measure_csi_rs_ports(
     };
     let ports = usize::from(codebook.nof_ports());
     let row_ok = matches!((res.row, ports), (CsiRsRow::Row3, 2) | (CsiRsRow::Row4, 4));
-    let n_ant = grids.len().min(2);
+    let n_ant = grids.len().min(crate::mimo::MAX_DIM);
     if n_ant == 0 || res.n_rb == 0 || !row_ok {
         return none;
     }
@@ -377,7 +391,10 @@ pub fn measure_csi_rs_ports(
     }
     let noise = (noise / n_noise.max(1) as f32).max(sig * 1e-4).max(1e-12);
     let mut best: Option<(f32, u8, Pmi, f32)> = None;
-    for rank in 1..=max_rank.clamp(1, 2).min(n_ant as u8) {
+    let top = max_rank
+        .clamp(1, crate::mimo::MAX_DIM as u8)
+        .min(n_ant.min(ports) as u8);
+    for rank in 1..=top {
         for pmi in pmi_hypotheses(codebook, rank) {
             let w = type1_precoder(codebook, rank, pmi);
             let mut se = 0.0f32;
@@ -386,29 +403,16 @@ pub fn measure_csi_rs_ports(
                 let g = |a: usize, l: usize| -> Complex32 {
                     hn[a].iter().zip(&w[l]).map(|(x, y)| x * y).sum()
                 };
-                if rank == 1 {
-                    let gain: f32 = (0..n_ant).map(|a| g(a, 0).norm_sqr()).sum();
-                    let sinr = gain / noise;
-                    se += (1.0 + sinr).log2();
-                } else {
-                    // Post-MMSE SINR per layer: 1 / [(I + GᴴG/σ²)⁻¹]_ll − 1.
-                    let gg = |l: usize, m: usize| {
-                        (0..n_ant)
-                            .map(|a| g(a, l).conj() * g(a, m))
-                            .sum::<Complex32>()
-                            / noise
-                    };
-                    let (m00, m11, m01) = (gg(0, 0) + 1.0, gg(1, 1) + 1.0, gg(0, 1));
-                    let det = m00 * m11 - m01 * m01.conj();
-                    if det.norm() < 1e-20 {
-                        continue;
-                    }
-                    for other in [m11, m00] {
-                        let inv_ll = (other / det).re.max(1e-9);
-                        let sinr = (1.0 / inv_ll - 1.0).max(0.0);
-                        se += (1.0 + sinr).log2();
-                    }
-                }
+                // Post-MMSE SINR per layer: 1 / [(I + GᴴG/σ²)⁻¹]_ll − 1
+                // (the MRC gain |g|²/σ² at rank 1).
+                let Some(sinrs) = crate::mimo::mmse_sinrs(g, n_ant, usize::from(rank), noise)
+                else {
+                    continue;
+                };
+                se += sinrs[..usize::from(rank)]
+                    .iter()
+                    .map(|s| (1.0 + s).log2())
+                    .sum::<f32>();
             }
             if best.is_none_or(|b| se > b.0) {
                 // Effective SINR for the CQI: the SINR whose capacity is the
@@ -748,7 +752,7 @@ mod tests {
         );
         assert_eq!((e.ri, e.pmi), (1, i2(1)), "{e:?}");
         // Codebook columns: unit total power per layer, rank-2 columns orthogonal.
-        check_codebook(Codebook::TwoPort, 4, 2);
+        check_codebook(Codebook::TwoPort, &[4, 2]);
         // A non-row-3 resource or no antennas: no estimate.
         let r1 = CsiRsMeasurement {
             row: CsiRsRow::Row1,
@@ -760,10 +764,11 @@ mod tests {
         );
     }
 
-    /// Every codebook column has total power 1/rank, rank-2 columns are
-    /// orthogonal, and the search space has the expected size.
-    fn check_codebook(cb: Codebook, n_rank1: usize, n_rank2: usize) {
-        for (rank, n) in [(1u8, n_rank1), (2, n_rank2)] {
+    /// Every codebook column has total power 1/rank, the columns of one
+    /// matrix are orthogonal, and the search space has the expected size
+    /// (`sizes[r - 1]` hypotheses at rank `r`).
+    fn check_codebook(cb: Codebook, sizes: &[usize]) {
+        for (rank, &n) in (1u8..).zip(sizes) {
             let hyps = pmi_hypotheses(cb, rank);
             assert_eq!(hyps.len(), n, "{cb:?} rank {rank}");
             for pmi in hyps {
@@ -774,9 +779,11 @@ mod tests {
                     let p: f32 = col.iter().map(|x| x.norm_sqr()).sum();
                     assert!((p - 1.0 / f32::from(rank)).abs() < 1e-5, "{pmi:?}: {p}");
                 }
-                if rank == 2 {
-                    let dot: Complex32 = w[0].iter().zip(&w[1]).map(|(a, b)| a.conj() * b).sum();
-                    assert!(dot.norm() < 1e-5, "{pmi:?}: {dot}");
+                for (i, a) in w.iter().enumerate() {
+                    for b in &w[i + 1..] {
+                        let dot: Complex32 = a.iter().zip(b).map(|(x, y)| x.conj() * y).sum();
+                        assert!(dot.norm() < 1e-5, "rank {rank} {pmi:?}: {dot}");
+                    }
                 }
             }
         }
@@ -784,7 +791,7 @@ mod tests {
 
     /// Grids of a 4-port row-4 resource seen through `h[antenna][port]`.
     fn four_port_grids(
-        h: &[[Complex32; 4]; 2],
+        h: &[[Complex32; 4]],
         res: &CsiRsMeasurement,
         slot: u32,
     ) -> Vec<Vec<Complex32>> {
@@ -794,7 +801,7 @@ mod tests {
             res.symbol as u32,
             2 * (res.start_rb + res.n_rb),
         );
-        let mut g = vec![vec![Complex32::new(0.0, 0.0); 12 * 52]; 2];
+        let mut g = vec![vec![Complex32::new(0.0, 0.0); 12 * 52]; h.len()];
         for n in res.start_rb..res.start_rb + res.n_rb {
             for (a, ga) in g.iter_mut().enumerate() {
                 for grp in 0..2 {
@@ -831,14 +838,14 @@ mod tests {
         for (got, want) in w[0].iter().zip(want) {
             assert!((got - want).norm() < 1e-6, "{:?}", w[0]);
         }
-        check_codebook(FOUR, 32, 32);
-        check_codebook(Codebook::SinglePanel { n1: 4, n2: 1 }, 64, 128);
+        check_codebook(FOUR, &[32, 32, 16, 16]);
+        check_codebook(Codebook::SinglePanel { n1: 4, n2: 1 }, &[64, 128, 96, 96]);
 
         let res = CsiRsMeasurement {
             row: CsiRsRow::Row4,
             ..two_port_res()
         };
-        let measure = |h: &[[Complex32; 4]; 2], max_rank| {
+        let measure = |h: &[[Complex32; 4]], max_rank| {
             let g = four_port_grids(h, &res, 7);
             let views: Vec<&[Complex32]> = g.iter().map(Vec::as_slice).collect();
             measure_csi_rs_ports(&views, |sc| sc, &res, 7, FOUR, max_rank)
@@ -873,5 +880,39 @@ mod tests {
             measure_csi_rs_ports(&views, |sc| sc, &r3, 7, FOUR, 2).sinr_db,
             f32::NEG_INFINITY
         );
+    }
+
+    /// Four receive antennas on a four-port resource: a full-rank channel
+    /// gives rank 4 (or the `ri-Restriction` cap), a channel with one weak
+    /// eigen-direction rank 3, and two antennas never more than rank 2.
+    #[test]
+    fn four_antennas_reach_rank_four() {
+        let c = Complex32::new;
+        let res = CsiRsMeasurement {
+            row: CsiRsRow::Row4,
+            ..two_port_res()
+        };
+        let measure = |h: &[[Complex32; 4]], max_rank| {
+            let g = four_port_grids(h, &res, 7);
+            let views: Vec<&[Complex32]> = g.iter().map(Vec::as_slice).collect();
+            measure_csi_rs_ports(&views, |sc| sc, &res, 7, FOUR, max_rank)
+        };
+        // Each antenna sees one port: H = I (full rank, equal gains).
+        let eye: Vec<[Complex32; 4]> = (0..4)
+            .map(|a| [0, 1, 2, 3].map(|p| c(if a == p { 1.0 } else { 0.0 }, 0.0)))
+            .collect();
+        let e = measure(&eye, 4);
+        assert_eq!(e.ri, 4, "{e:?}");
+        assert!(e.cqi >= 13, "{e:?}");
+        assert_eq!(measure(&eye, 3).ri, 3);
+        assert_eq!(measure(&eye, 2).ri, 2);
+        assert!(measure(&eye[..2], 4).ri <= 2);
+        // A rank-3 channel: the matrix spans three of the four directions
+        // (the fourth antenna repeats the third), so a fourth layer only
+        // adds interference.
+        let mut deficient = eye.clone();
+        deficient[3] = deficient[2];
+        let e = measure(&deficient, 4);
+        assert_eq!(e.ri, 3, "{e:?}");
     }
 }

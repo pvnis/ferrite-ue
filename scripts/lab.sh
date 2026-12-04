@@ -6,6 +6,7 @@
 # config-id ∈ T1 (tdd_n78_10mhz) T2 (tdd_n78_10mhz_dddsu) T3 (tdd_n78_20mhz)
 #             T4 (tdd_n78_10mhz_drx) T5 (tdd_n78_10mhz_2x2, two DL antennas)
 #             T8 (tdd_n78_10mhz_4x2, four DL antennas through the emulator)
+#             T9 (the T8 cell with four UE antennas: up to four DL layers)
 #             T6 (tdd_n78_10mhz_ulheavy, DDSUUUUUUU)
 #             T7 (tdd_n78_10mhz_dlheavy, DDDDDDDDSU)
 #             C1 (tdd_n48_10mhz, CBRS, DDDDDDDSUU)
@@ -45,6 +46,7 @@ case "$ID" in
   T4) CFG=gnb_zmq_tdd_n78_10mhz_drx;   ARFCN=626000; SRATE=15.36; DLF=3390; ULF=3390;;
   T5) CFG=gnb_zmq_tdd_n78_10mhz_2x2;   ARFCN=626000; SRATE=15.36; DLF=3390; ULF=3390; UE_TX="tcp://127.0.0.1:2100,tcp://127.0.0.1:2102";;
   T8) CFG=gnb_zmq_tdd_n78_10mhz_4x2;   ARFCN=626000; SRATE=15.36; DLF=3390; ULF=3390; UE_TX="tcp://127.0.0.1:2100,tcp://127.0.0.1:2102,tcp://127.0.0.1:2104,tcp://127.0.0.1:2106"; UE_RX_PORTS=2;;
+  T9) CFG=gnb_zmq_tdd_n78_10mhz_4x2;   ARFCN=626000; SRATE=15.36; DLF=3390; ULF=3390; UE_TX="tcp://127.0.0.1:2100,tcp://127.0.0.1:2102,tcp://127.0.0.1:2104,tcp://127.0.0.1:2106"; UE_RX_PORTS=4;;
   T6) CFG=gnb_zmq_tdd_n78_10mhz_ulheavy; ARFCN=626000; SRATE=15.36; DLF=3390; ULF=3390;;
   T7) CFG=gnb_zmq_tdd_n78_10mhz_dlheavy; ARFCN=626000; SRATE=15.36; DLF=3390; ULF=3390;;
   C1) CFG=gnb_zmq_tdd_n48_10mhz;       ARFCN=640000; SRATE=15.36; DLF=3600; ULF=3600;;

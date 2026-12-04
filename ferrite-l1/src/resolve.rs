@@ -516,7 +516,7 @@ impl DciResolver {
         let mcs = self.mcs(self.pdsch_mcs, d.mcs);
         let ports = dmrs::dci_1_1_antenna_ports_type1_len1(d.antenna_ports)?;
         let cdm = ports.nof_cdm_groups_without_data;
-        if ports.ports.len() > 2 {
+        if ports.ports.len() > 4 {
             log::debug!(
                 "DCI 1_1 with {} layers: not supported, grant dropped",
                 ports.ports.len()
@@ -1330,16 +1330,24 @@ mod tests {
             g2.tbs_bits,
             g1.tbs_bits
         );
-        // Value 10 (four ports) is not supported.
-        assert!(r
-            .resolve_1_1(
-                &dci_1_1(&r, riv_encode(0, 24, N_RB), 0, 20, 1, 0, 7, 2, 1, 2, 10),
-                Rnti(0x4601),
-                slot(40),
-                8,
-                16
-            )
-            .is_none());
+        // Value 10: ports 1000–1003 over both CDM groups → four layers.
+        let g4 = dl(r.resolve_1_1(
+            &dci_1_1(&r, riv_encode(0, 24, N_RB), 0, 20, 1, 0, 7, 2, 1, 2, 10),
+            Rnti(0x4601),
+            slot(40),
+            8,
+            16,
+        ));
+        assert_eq!(
+            (g4.n_layers, g4.dmrs_ports.clone(), g4.cdm_groups_wo_data),
+            (4, vec![0, 1, 2, 3], 2)
+        );
+        assert!(
+            g4.tbs_bits > 3 * g1.tbs_bits,
+            "{} vs {}",
+            g4.tbs_bits,
+            g1.tbs_bits
+        );
     }
 
     /// DCI 0_1 payload with the resolver's field widths.

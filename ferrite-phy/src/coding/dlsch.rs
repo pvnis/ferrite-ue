@@ -129,15 +129,15 @@ fn interleave(e: &[u8], qm: usize) -> Vec<u8> {
     out
 }
 
-/// `k0` for one code block (Table 5.4.2.1-2), given RV, base graph, and `Ncb`.
+/// `k0` for one code block (Table 5.4.2.1-2), given RV, base graph, and `Ncb`:
+/// `⌊num·Ncb / (66·Zc)⌋·Zc` (BG1; 50 for BG2). With limited-buffer rate
+/// matching `Ncb` need not be a multiple of `Zc`.
 fn k0_of(rv: u8, bg: BaseGraph, ncb: usize, zc: usize) -> usize {
-    let nrows = ncb / zc; // = N_base - 2 columns worth
-    let f = |num: usize| {
-        (num * nrows).div_euclid(match bg {
-            BaseGraph::Bg1 => 66,
-            BaseGraph::Bg2 => 50,
-        }) * zc
+    let cols = match bg {
+        BaseGraph::Bg1 => 66,
+        BaseGraph::Bg2 => 50,
     };
+    let f = |num: usize| (num * ncb) / (cols * zc) * zc;
     match (bg, rv) {
         (_, 0) => 0,
         (BaseGraph::Bg1, 1) => f(17),
@@ -149,6 +149,78 @@ fn k0_of(rv: u8, bg: BaseGraph, ncb: usize, zc: usize) -> usize {
         _ => 0,
     }
 }
+
+/// Rate-matching inputs beyond the transport block itself (TS 38.212
+/// §5.4.2.1): the layers the codeword is mapped to (code blocks get whole
+/// `N_L·Q_m` groups of the `G` bits) and `TBS_LBRM` in bits when limited-buffer
+/// rate matching applies (DL-SCH: always, with the gNB's `TBS_LBRM`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RmParams {
+    pub n_layers: usize,
+    pub tbs_lbrm: Option<usize>,
+}
+
+impl Default for RmParams {
+    fn default() -> Self {
+        Self {
+            n_layers: 1,
+            tbs_lbrm: None,
+        }
+    }
+}
+
+impl RmParams {
+    /// Circular buffer length `N_cb = min(N, N_ref)`, `N_ref = ⌊TBS_LBRM /
+    /// (C·R_LBRM)⌋` with `R_LBRM = 2/3` (OCUDU's `ldpc::compute_N_ref`).
+    pub fn ncb(&self, n: usize, c: usize) -> usize {
+        match self.tbs_lbrm {
+            Some(t) => n.min(t * 3 / (2 * c.max(1))),
+            None => n,
+        }
+    }
+
+    /// `E_r` of code block `j` out of `c` for `g` coded bits and modulation
+    /// order `qm`: with `G' = G / (N_L·Q_m)` the first `C − (G' mod C)`
+    /// blocks get `N_L·Q_m·⌊G'/C⌋`, the rest `N_L·Q_m·⌈G'/C⌉`.
+    pub fn e_r(&self, g: usize, c: usize, qm: usize, j: usize) -> usize {
+        let unit = self.n_layers.max(1) * qm.max(1);
+        let gp = g / unit;
+        let c = c.max(1);
+        if j < c - gp % c {
+            unit * (gp / c)
+        } else {
+            unit * gp.div_ceil(c)
+        }
+    }
+}
+
+/// `TBS_LBRM` in bits (TS 38.212 §5.4.2.1; OCUDU's
+/// `tbs_calculator_dlsch_lbrm`): the TBS for `min(layers, 4)` layers, the
+/// highest modulation order of the MCS table (`qm_max`), code rate 948/1024
+/// and `N_RE = 156·n_PRB,LBRM`, with `n_PRB,LBRM` from Table 5.4.2.1-1 for a
+/// BWP of `n_prb` PRBs.
+pub fn tbs_lbrm_bits(layers: u8, qm_max: u8, n_prb: usize) -> usize {
+    let n_prb_lbrm = match n_prb {
+        0..=32 => 32,
+        33..=66 => 66,
+        67..=107 => 107,
+        108..=135 => 135,
+        136..=162 => 162,
+        163..=217 => 217,
+        _ => 273,
+    };
+    ferrite_ran::tbs::tbs(
+        156,
+        n_prb_lbrm,
+        qm_max,
+        948,
+        usize::from(layers.clamp(1, 4)),
+    )
+}
+
+/// OCUDU's `TBS_LBRM` when `maxMIMO-Layers` is not configured: 159 749 bytes
+/// (four layers, 256-QAM, 273 PRBs).
+pub const TBS_LBRM_DEFAULT_BITS: usize = 159_749 * 8;
 
 /// Rate-match one code block's codeword `d` (length `N = Ncb`, filler positions
 /// marked) to `E` bits (forward, for the encoder/tests). `filler` marks
@@ -194,7 +266,14 @@ fn de_rate_match_cb(f: &[f32], filler: &[bool], ncb: usize, k0: usize, qm: usize
 /// Encode ONE code block: `cb_bits` are the `K'` populated bits (info + any
 /// CB-CRC), padded with filler to `K`, LDPC-encoded, punctured (drop the first
 /// `2·Zc` systematic), and rate-matched to `e_r` bits at this RV.
-fn encode_cb(cb_bits: &[u8], p: &SegParams, e_r: usize, rv: u8, qm: usize) -> Vec<u8> {
+fn encode_cb(
+    cb_bits: &[u8],
+    p: &SegParams,
+    e_r: usize,
+    rv: u8,
+    qm: usize,
+    rm: RmParams,
+) -> Vec<u8> {
     // code block: cb_bits then filler (NULL modeled as 0 here; excluded via mask)
     let mut cb = vec![0u8; p.k];
     cb[..cb_bits.len()].copy_from_slice(cb_bits);
@@ -204,8 +283,8 @@ fn encode_cb(cb_bits: &[u8], p: &SegParams, e_r: usize, rv: u8, qm: usize) -> Ve
     };
     let code = g.encode(&cb); // full 52·Zc (or 68·Zc) codeword
                               // d = codeword minus first 2·Zc punctured systematic bits.
-    let d = &code[2 * p.zc..];
-    let ncb = d.len();
+    let ncb = rm.ncb(code.len() - 2 * p.zc, p.c);
+    let d = &code[2 * p.zc..2 * p.zc + ncb];
     // filler mask over the circular buffer (d-index): systematic filler bits at
     // codeword positions [K', K) → d-index [K'-2Zc, K-2Zc).
     let mut filler = vec![false; ncb];
@@ -225,7 +304,7 @@ pub fn dlsch_encode_single(tb: &[u8], e_len: usize, r: f64, qm: usize, rv: u8) -
     assert_eq!(p.c, 1, "single-CB helper");
     // b = tb || TB-CRC (CRC16 for A<=3824, else CRC24A)
     let b = tb_crc(tb.len()).attach(tb);
-    encode_cb(&b, &p, e_len, rv, qm)
+    encode_cb(&b, &p, e_len, rv, qm, RmParams::default())
 }
 
 /// Encode one transport block to `E` (UL/DL)-SCH bits, segmenting into multiple
@@ -233,29 +312,35 @@ pub fn dlsch_encode_single(tb: &[u8], e_len: usize, r: f64, qm: usize, rv: u8) -
 /// (§5.2.2, §5.4.2.1). Single-CB TBs give byte-identical output to
 /// [`dlsch_encode_single`]. `qm` modulation order, `rv` redundancy version.
 pub fn dlsch_encode(tb: &[u8], e_len: usize, r: f64, qm: usize, rv: u8) -> Vec<u8> {
+    dlsch_encode_rm(tb, e_len, r, qm, rv, RmParams::default())
+}
+
+/// [`dlsch_encode`] with the layer count and limited-buffer rate matching of
+/// `rm` (TS 38.212 §5.4.2.1).
+pub fn dlsch_encode_rm(
+    tb: &[u8],
+    e_len: usize,
+    r: f64,
+    qm: usize,
+    rv: u8,
+    rm: RmParams,
+) -> Vec<u8> {
     let p = seg_params(tb.len(), r);
     // b = tb || TB-CRC (CRC24A for A>3824 — always the case once C>1).
     let b = tb_crc(tb.len()).attach(tb);
     if p.c == 1 {
-        return encode_cb(&b, &p, e_len, rv, qm);
+        return encode_cb(&b, &p, e_len, rv, qm, rm);
     }
     // Multi-CB: split `b` into C blocks of `k_info` info bits, each closed with a
-    // CRC24B (§5.2.2), then distribute the grant's E bits across the blocks
-    // (§5.4.2.1, Nl = 1 layer): the first `C - (G/Qm mod C)` blocks get the floor
-    // length, the rest get one more Qm-group. Concatenate the rate-matched blocks.
-    let g_by = e_len / qm; // G / (Nl·Qm), Nl = 1
-    let base = g_by / p.c;
-    let rem = g_by % p.c;
+    // CRC24B (§5.2.2), then distribute the grant's E bits across the blocks in
+    // `N_L·Q_m` groups (§5.4.2.1, [`RmParams::e_r`]). Concatenate the
+    // rate-matched blocks.
     let mut out = Vec::with_capacity(e_len);
     for j in 0..p.c {
-        let e_r = if j < p.c - rem {
-            base * qm
-        } else {
-            (base + 1) * qm
-        };
+        let e_r = rm.e_r(e_len, p.c, qm, j);
         let info = &b[j * p.k_info..(j + 1) * p.k_info];
         let cb_bits = CRC24B.attach(info); // k_info info + 24 CB-CRC = K'
-        out.extend(encode_cb(&cb_bits, &p, e_r, rv, qm));
+        out.extend(encode_cb(&cb_bits, &p, e_r, rv, qm, rm));
     }
     out
 }
@@ -349,16 +434,30 @@ pub fn dlsch_decode_single_bits(
     rv: u8,
     max_iter: usize,
 ) -> (Vec<u8>, bool, bool) {
+    dlsch_decode_bits(f, tbs, r, qm, rv, max_iter, RmParams::default())
+}
+
+/// Decode a transport block of one or more code blocks, rate matched with
+/// `rm`, into `(tb_bits, converged, crc_ok)`.
+pub fn dlsch_decode_bits(
+    f: &[f32],
+    tbs: usize,
+    r: f64,
+    qm: usize,
+    rv: u8,
+    max_iter: usize,
+    rm: RmParams,
+) -> (Vec<u8>, bool, bool) {
     let p = seg_params(tbs, r);
     if p.c > 1 {
-        return dlsch_decode_multi(f, tbs, qm, rv, max_iter, &p);
+        return dlsch_decode_multi(f, tbs, qm, rv, max_iter, &p, rm);
     }
     let b_len = tbs + tb_crc(tbs).width();
     // seg_params only picks lifting sizes of the 38.212 table.
     let Some(g) = LdpcGraph::new(p.bg, p.zc as u16) else {
         return (vec![0u8; tbs], false, false);
     };
-    let ncb = g.n() - 2 * p.zc;
+    let ncb = rm.ncb(g.n() - 2 * p.zc, 1);
     let mut filler = vec![false; ncb];
     let fstart = b_len.saturating_sub(2 * p.zc);
     for f in filler.iter_mut().take(p.k - 2 * p.zc).skip(fstart) {
@@ -367,7 +466,7 @@ pub fn dlsch_decode_single_bits(
     let k0 = k0_of(rv, p.bg, ncb, p.zc);
     let cb_llr = de_rate_match_cb(f, &filler, ncb, k0, qm);
     let mut full = vec![0f32; g.n()];
-    full[2 * p.zc..].copy_from_slice(&cb_llr);
+    full[2 * p.zc..2 * p.zc + ncb].copy_from_slice(&cb_llr);
     let (info, converged) = g.decode(&full, max_iter, 0.75);
     let b = &info[..b_len];
     (b[..tbs].to_vec(), converged, tb_crc(tbs).check(b))
@@ -386,15 +485,13 @@ fn dlsch_decode_multi(
     rv: u8,
     max_iter: usize,
     p: &SegParams,
+    rm: RmParams,
 ) -> (Vec<u8>, bool, bool) {
-    let g_by = f.len() / qm;
-    let base = g_by / p.c;
-    let rem = g_by % p.c;
     // seg_params only picks lifting sizes of the 38.212 table.
     let Some(g) = LdpcGraph::new(p.bg, p.zc as u16) else {
         return (vec![0u8; tbs], false, false);
     };
-    let ncb = g.n() - 2 * p.zc;
+    let ncb = rm.ncb(g.n() - 2 * p.zc, p.c);
     let k_prime = p.k_info + p.l; // K' = info + CB-CRC (24)
     let mut filler = vec![false; ncb];
     let fstart = k_prime.saturating_sub(2 * p.zc);
@@ -406,18 +503,14 @@ fn dlsch_decode_multi(
     let mut all_conv = true;
     let mut off = 0;
     for j in 0..p.c {
-        let e_r = if j < p.c - rem {
-            base * qm
-        } else {
-            (base + 1) * qm
-        };
+        let e_r = rm.e_r(f.len(), p.c, qm, j);
         if off + e_r > f.len() {
             return (vec![0u8; tbs], false, false); // malformed E length → NACK, don't panic
         }
         let cb_llr = de_rate_match_cb(&f[off..off + e_r], &filler, ncb, k0, qm);
         off += e_r;
         let mut full = vec![0f32; g.n()];
-        full[2 * p.zc..].copy_from_slice(&cb_llr);
+        full[2 * p.zc..2 * p.zc + ncb].copy_from_slice(&cb_llr);
         let (info, conv) = g.decode(&full, max_iter, 0.75);
         all_conv &= conv;
         b.extend_from_slice(&info[..p.k_info]); // drop the per-CB CRC24B
@@ -438,6 +531,12 @@ pub fn check_cb_crc(cb: &[u8]) -> bool {
 /// of one transport block (HARQ soft-combining / incremental redundancy) and decodes
 /// the sum with [`dlsch_decode_cb`]. Returns an empty vec if the block isn't single-CB.
 pub fn dlsch_cb_llr(f: &[f32], tbs: usize, r: f64, qm: usize, rv: u8) -> Vec<f32> {
+    dlsch_cb_llr_rm(f, tbs, r, qm, rv, RmParams::default())
+}
+
+/// [`dlsch_cb_llr`] for a block rate matched with `rm`: the buffer has the
+/// limited `N_cb` (shorter than `N` under LBRM; [`dlsch_decode_cb`] pads it).
+pub fn dlsch_cb_llr_rm(f: &[f32], tbs: usize, r: f64, qm: usize, rv: u8, rm: RmParams) -> Vec<f32> {
     let p = seg_params(tbs, r);
     if p.c != 1 {
         return Vec::new();
@@ -446,7 +545,7 @@ pub fn dlsch_cb_llr(f: &[f32], tbs: usize, r: f64, qm: usize, rv: u8) -> Vec<f32
     let Some(g) = LdpcGraph::new(p.bg, p.zc as u16) else {
         return Vec::new();
     };
-    let ncb = g.n() - 2 * p.zc;
+    let ncb = rm.ncb(g.n() - 2 * p.zc, 1);
     let mut filler = vec![false; ncb];
     let fstart = b_len.saturating_sub(2 * p.zc);
     for f in filler.iter_mut().take(p.k - 2 * p.zc).skip(fstart) {
@@ -726,6 +825,80 @@ mod tests {
 
     /// Full multi-CB round trip: encode a >1-code-block TB, then decode it back
     /// through the (now multi-CB-aware) receive path on a clean channel.
+    /// TS 38.212 §5.4.2.1 `TBS_LBRM`: four layers, 256-QAM and 273 PRBs is
+    /// OCUDU's default of 159 749 bytes; fewer PRBs / layers shrink it.
+    #[test]
+    fn tbs_lbrm_matches_ocudu_default() {
+        assert_eq!(tbs_lbrm_bits(4, 8, 273), TBS_LBRM_DEFAULT_BITS);
+        assert_eq!(tbs_lbrm_bits(8, 8, 300), TBS_LBRM_DEFAULT_BITS);
+        assert!(tbs_lbrm_bits(4, 8, 51) < tbs_lbrm_bits(4, 8, 106));
+        assert!(tbs_lbrm_bits(2, 8, 51) < tbs_lbrm_bits(4, 8, 51));
+        // N_ref = ⌊3·TBS_LBRM / (2C)⌋, capped by N.
+        let rm = RmParams {
+            n_layers: 1,
+            tbs_lbrm: Some(21_000),
+        };
+        assert_eq!(rm.ncb(21_120, 3), 10_500);
+        assert_eq!(rm.ncb(8_000, 3), 8_000);
+        assert_eq!(RmParams::default().ncb(21_120, 3), 21_120);
+        // k0 with an N_cb that is not a multiple of Zc: ⌊33·10500/(66·320)⌋·320.
+        assert_eq!(k0_of(2, BaseGraph::Bg1, 10_500, 320), 5_120);
+        assert_eq!(k0_of(2, BaseGraph::Bg1, 66 * 320 - 2 * 320, 320), 32 * 320);
+    }
+
+    /// Code blocks take whole `N_L·Q_m` groups of `G` and add up to it.
+    #[test]
+    fn code_block_lengths_in_layer_groups() {
+        let rm = RmParams {
+            n_layers: 4,
+            tbs_lbrm: None,
+        };
+        let (g, c, qm) = (4 * 6 * 1001 + 5, 3, 6);
+        let e: Vec<usize> = (0..c).map(|j| rm.e_r(g, c, qm, j)).collect();
+        assert!(e.iter().all(|x| x % 24 == 0), "{e:?}");
+        assert_eq!(e, vec![24 * 333, 24 * 334, 24 * 334]);
+        assert!(e.iter().sum::<usize>() <= g);
+    }
+
+    /// A multi-block TB on four layers rate matched to a limited buffer
+    /// (`N_cb = N_ref < N`, E > N_cb so the circular buffer wraps): it
+    /// decodes at RV 0 and RV 2 with the same LBRM parameters, and fails when
+    /// the receiver assumes the full buffer.
+    #[test]
+    fn lbrm_multi_cb_four_layers_roundtrip() {
+        let mut rng = Rng(0x1B2B_4A77);
+        // A valid TBS: B = A + 24 splits into C = 3 equal blocks.
+        let (tbs, qm, r) = (19_992usize, 2usize, 0.4f64);
+        let p = seg_params(tbs, r);
+        assert_eq!((p.c, (tbs + 24) % (8 * p.c)), (3, 0));
+        let rm = RmParams {
+            n_layers: 4,
+            tbs_lbrm: Some(21_000),
+        };
+        let n = (if p.bg == BaseGraph::Bg1 { 66 } else { 50 }) * p.zc - 2 * p.zc;
+        assert!(rm.ncb(n, p.c) < n, "LBRM must clip: N {n}");
+        let e_len = ((tbs + 24) as f64 / r) as usize / (4 * qm) * (4 * qm);
+        let tb: Vec<u8> = (0..tbs).map(|_| rng.bit()).collect();
+        let llr_of = |bits: Vec<u8>| -> Vec<f32> {
+            bits.iter()
+                .map(|&b| if b == 0 { 8.0 } else { -8.0 })
+                .collect()
+        };
+        for rv in [0u8, 2] {
+            let llr = llr_of(dlsch_encode_rm(&tb, e_len, r, qm, rv, rm));
+            assert_eq!(llr.len(), e_len);
+            let (bits, _conv, crc) = dlsch_decode_bits(&llr, tbs, r, qm, rv, 30, rm);
+            assert!(crc, "rv {rv}: CRC failed");
+            assert_eq!(bits, tb, "rv {rv}");
+            let full = RmParams {
+                tbs_lbrm: None,
+                ..rm
+            };
+            let (_, _, crc) = dlsch_decode_bits(&llr, tbs, r, qm, rv, 30, full);
+            assert!(!crc, "rv {rv}: decoded without the limited buffer");
+        }
+    }
+
     #[test]
     fn dlsch_multi_cb_roundtrip() {
         let mut rng = Rng(0xD15C_2CB0);

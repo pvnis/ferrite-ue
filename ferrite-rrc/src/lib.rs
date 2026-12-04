@@ -232,6 +232,9 @@ pub enum MacNotification {
 pub struct RrcConfig {
     /// Supported NR bands advertised in the UE capability.
     pub bands: Vec<u16>,
+    /// PDSCH layers advertised in the UE capability (`maxNumberMIMO-LayersPDSCH`:
+    /// 2 or 4; 1 = single layer, no feature sets).
+    pub pdsch_max_layers: u8,
     /// `establishmentCause` for the connection request (mo-Signalling = 3).
     pub establishment_cause: u8,
     /// 39-bit random UE identity (None → derived from the clock).
@@ -246,6 +249,7 @@ impl Default for RrcConfig {
     fn default() -> Self {
         Self {
             bands: vec![3, 78],
+            pdsch_max_layers: 1,
             establishment_cause: 3,
             ue_random_id: None,
             t300_ms: 1000,
@@ -901,7 +905,11 @@ impl RrcUe {
                 self.events.push(RrcEvent::VerifySecurity(sec));
             }
             derive::DlDcch::UeCapabilityEnquiry { tid } => {
-                let pdu = derive::encode_ue_capability_information(tid, &self.cfg.bands);
+                let pdu = derive::encode_ue_capability_information(
+                    tid,
+                    &self.cfg.bands,
+                    self.cfg.pdsch_max_layers,
+                );
                 self.events.push(RrcEvent::TxSrb { srb: 1, pdu });
             }
             derive::DlDcch::Reconfiguration {

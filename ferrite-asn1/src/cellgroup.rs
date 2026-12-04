@@ -740,7 +740,9 @@ pub struct PdschCodeBlockGroupTransmission {
 
 /// `PDSCH-ServingCellConfig ::= SEQUENCE { codeBlockGroupTransmission SetupRelease {…} OPTIONAL,
 /// xOverhead ENUMERATED { xOh6, xOh12, xOh18 } OPTIONAL, nrofHARQ-ProcessesForPDSCH ENUMERATED
-/// { n2, n4, n6, n10, n12, n16 } OPTIONAL, pucch-Cell ServCellIndex OPTIONAL, ... }`.
+/// { n2, n4, n6, n10, n12, n16 } OPTIONAL, pucch-Cell ServCellIndex OPTIONAL, ...,
+/// [[ maxMIMO-Layers INTEGER (1..8) OPTIONAL, processingType2Enabled BOOLEAN OPTIONAL ]],
+/// ... }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PdschServingCellConfig {
     pub code_block_group_transmission: Option<SetupRelease<PdschCodeBlockGroupTransmission>>,
@@ -748,6 +750,10 @@ pub struct PdschServingCellConfig {
     /// Absent ⇒ 8 (TS 38.331).
     pub nrof_harq_processes_for_pdsch: Option<u8>,
     pub pucch_cell: Option<u8>,
+    /// `maxMIMO-Layers` (first extension group): the most PDSCH layers the
+    /// gNB schedules, and the layer count behind `TBS_LBRM` (TS 38.212
+    /// §5.4.2.1).
+    pub max_mimo_layers: Option<u8>,
 }
 
 impl PdschServingCellConfig {
@@ -921,14 +927,22 @@ impl ServingCellConfig {
                     let nrof_harq_processes_for_pdsch =
                         r.opt(nharq, |r| Ok([2u8, 4, 6, 10, 12, 16][r.enu(6)? as usize]))?;
                     let pucch_cell = r.opt(pcell, |r| r.u8(0, 31))?;
+                    let mut max_mimo_layers = None;
                     if e {
-                        r.skip_ext_additions()?;
+                        r.ext_additions(|i, sub| {
+                            if i == 0 {
+                                let [layers, _type2] = sub.opt_bits::<2>()?;
+                                max_mimo_layers = sub.opt(layers, |r| r.u8(1, 8))?;
+                            }
+                            Ok(())
+                        })?;
                     }
                     Ok(PdschServingCellConfig {
                         code_block_group_transmission,
                         x_overhead,
                         nrof_harq_processes_for_pdsch,
                         pucch_cell,
+                        max_mimo_layers,
                     })
                 })
             })

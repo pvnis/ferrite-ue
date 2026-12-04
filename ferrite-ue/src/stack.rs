@@ -176,8 +176,19 @@ impl Stack {
             duplex: cfg.duplex,
             band: cfg.band,
         };
+        // PDSCH layers the UE can receive: one per downlink antenna (ZMQ
+        // endpoint), the codebook's 2 or 4 (the SDR backend opens one channel).
+        let pdsch_max_layers = match &cfg.radio {
+            crate::config::RadioConfig::Zmq { tx, .. } => match tx.len() {
+                0 | 1 => 1,
+                2 | 3 => 2,
+                _ => 4,
+            },
+            _ => 1,
+        };
         let rrc = RrcUe::new(RrcConfig {
             bands: vec![cfg.band],
+            pdsch_max_layers,
             tx_lead_slots: cfg.tx_lead,
             ..RrcConfig::default()
         });

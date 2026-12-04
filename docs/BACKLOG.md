@@ -29,13 +29,27 @@ transport (see `ARCHITECTURE.md`, radio backend section).
          channel per antenna and port, codebook search over every PMI of
          ranks 1–2 (`csi::type1_precoder`, `pmi_hypotheses`; the beam
          construction is OCUDU's / TS 38.214 Table 5.2.2.2.1-5/-6).
-      3. [ ] UE capability that says what the UE does (`featureSets` with
-         `maxNumberMIMO-LayersPDSCH` = 2 and the CSI-RS port limits, which
-         the band combinations must reference: `featureSetCombinations`,
-         `supportedBandCombinationList`). Not needed for OCUDU, which reads
-         the capability only for uplink MIMO and the Type II codebook;
-         worth doing for a gNB that honours it. A sizeable UPER job; check
-         the result with Wireshark (S31).
+      3. [x] 2026-12-04 UE capability that says what the UE does:
+         `featureSets` (one downlink set per SCS with
+         `maxNumberMIMO-LayersPDSCH` = the receive antennas: 1, 2 or 4),
+         `featureSetCombinations` and `supportedBandCombinationList` (one
+         single-band combination per band). OCUDU does read it after all:
+         `pdsch_max_rank` defaults to one layer, and the cell's layers are
+         capped by it, so without it no UE got more than one PDSCH layer
+         from a gNB that honours the capability. Checked bit-exactly
+         against OCUDU's ASN.1 (`target/ucap-check`, unit test
+         `ue_nr_capability_with_mimo_layers_matches_ocudu`).
+      5. [~] 2026-12-04 Four layers (branch `dl-4-layers`): Type I ranks
+         3–4 (TS 38.214 Table 5.2.2.2.1-7/-8, `Codebook::rank34_offsets`),
+         CSI on up to four antennas with post-MMSE SINRs for any rank
+         (`ferrite_phy::mimo`), the PDSCH MMSE equaliser for up to four
+         layers on DM-RS ports 0–3, DCI 1_1 grants of three/four layers,
+         and DL-SCH limited-buffer rate matching (`maxMIMO-Layers` →
+         `TBS_LBRM`, `N_cb = min(N, N_ref)`, exact `k0`) with code blocks in
+         `N_L·Q_m` groups — both only matter once the gNB configures
+         `maxMIMO-Layers` or sends more than one layer, and OCUDU always
+         rate matches to a limited buffer. Lab cell T9 (`lab.sh T9`: the
+         T8 cell with four UE antennas). Open: the T9 run itself.
       4. [x] 2026-11-18 Lab cell T8 (4 TX ports through ferrite-chanem to
          the UE's two; `lab.sh T8`): S28 passes, the gNB decodes the 11-bit
          reports (RI 2, i1,1 = 4, i1,3 = 1, i2 = 1, CQI 15 on the unfaded
@@ -155,7 +169,8 @@ transport (see `ARCHITECTURE.md`, radio backend section).
       two-layer PDSCHs in a 40 s run. Done 2026-11-15: the channel
       emulator in Rust (`ferrite-chanem`: TDL-A/B/C, EPA/EVA/ETU fading per
       antenna pair, delay, UE clock error, AWGN; `lab.sh CHANEM=…`, stage
-      S30): T5 keeps two layers through 2x2 TDL-A. Open: three/four layers,
+      S30): T5 keeps two layers through 2x2 TDL-A. Three/four layers: see
+      4-port CSI item 5 above. Open:
       the SDR two-channel receive path, CDL / Sionna RT ray-traced channels
       (spatially correlated antennas), and a faster 2x2 fading path (the
       emulator runs 2x2 TDL at ~0.3–0.6× real time). Fixed 2026-11-18:

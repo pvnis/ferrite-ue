@@ -1463,8 +1463,8 @@ fn csi_rs_measured(r: &CsiRsResource) -> Option<csi::CsiRsRow> {
 
 /// The codebook and highest allowed rank a multi-port resource is measured
 /// against: the CSI report whose codebook has the resource's port count
-/// (two ports: the two-port codebook; four: N1 = 2, N2 = 1, OCUDU's), rank 2
-/// at most (two receive antennas).
+/// (two ports: the two-port codebook; four: N1 = 2, N2 = 1, OCUDU's), rank 4
+/// at most (the measurement also caps it at the receive antennas and ports).
 fn csi_codebook(cfg: &PhyConfig, nof_ports: u8) -> (Codebook, u8) {
     let default = match nof_ports {
         2 => Codebook::TwoPort,
@@ -1476,7 +1476,7 @@ fn csi_codebook(cfg: &PhyConfig, nof_ports: u8) -> (Codebook, u8) {
         .find(|c| c.codebook.nof_ports() == nof_ports)
         .map_or((default, 2), |c| {
             let max = c.allowed_ranks().into_iter().max().unwrap_or(1);
-            (c.codebook, max.min(2))
+            (c.codebook, max.min(4))
         })
 }
 
@@ -1563,7 +1563,24 @@ fn worker_config(
         csi_patterns: patterns,
         csi_meas: meas,
         csi_rate_match_enabled: configured,
+        tbs_lbrm_bits: pdsch_tbs_lbrm(cfg),
     }
+}
+
+/// `TBS_LBRM` of the UE's PDSCHs (TS 38.212 §5.4.2.1, as OCUDU's
+/// `compute_pdsch_tbs_lbrm`): `maxMIMO-Layers`, the MCS table's highest
+/// modulation order and the DL BWP size; OCUDU's default without
+/// `maxMIMO-Layers`.
+fn pdsch_tbs_lbrm(cfg: &PhyConfig) -> usize {
+    use ferrite_phy::coding::dlsch;
+    let Some(layers) = cfg.pdsch.max_mimo_layers else {
+        return dlsch::TBS_LBRM_DEFAULT_BITS;
+    };
+    let qm_max = match cfg.pdsch.mcs_table {
+        crate::config::McsTableSel::Qam256 => 8,
+        _ => 6,
+    };
+    dlsch::tbs_lbrm_bits(layers, qm_max, cfg.dl_bwp.n_rb as usize)
 }
 
 #[cfg(test)]

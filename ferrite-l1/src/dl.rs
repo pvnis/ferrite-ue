@@ -533,6 +533,24 @@ pub struct WorkerConfig {
     /// (measurement, period, offset, (codebook, highest rank)).
     pub csi_meas: Vec<(csi::CsiRsMeasurement, u32, u32, (Codebook, u8))>,
     pub csi_rate_match_enabled: bool,
+    /// `TBS_LBRM` (bits) of the UE's C-/TC-RNTI PDSCHs: from `maxMIMO-Layers`
+    /// once configured, else OCUDU's default (TS 38.212 §5.4.2.1).
+    pub tbs_lbrm_bits: usize,
+}
+
+impl WorkerConfig {
+    /// Rate-matching parameters of a PDSCH for `kind` with `n_layers` layers:
+    /// the UE's `TBS_LBRM` for its own PDSCHs, the default for broadcast ones
+    /// (SI, paging, RAR), as OCUDU's scheduler sets them.
+    fn rm_params(&self, kind: RntiKind, n_layers: u8) -> dlsch::RmParams {
+        dlsch::RmParams {
+            n_layers: usize::from(n_layers.max(1)),
+            tbs_lbrm: Some(match kind {
+                RntiKind::C | RntiKind::Tc => self.tbs_lbrm_bits,
+                _ => dlsch::TBS_LBRM_DEFAULT_BITS,
+            }),
+        }
+    }
 }
 
 struct SoftBuffer {
@@ -1003,8 +1021,9 @@ impl PdschWorker {
         let qm = g.mcs.qm as usize;
         let key = (HarqSpace::of(g.rnti_kind), g.harq_id);
         // Standalone decode first (fast path); then soft-combine for retransmissions.
+        let rm = self.cfg.rm_params(g.rnti_kind, g.n_layers);
         let (bits, _conv, crc) =
-            dlsch::dlsch_decode_single_bits(&llr, tbs, r, qm, g.rv, self.max_iter);
+            dlsch::dlsch_decode_bits(&llr, tbs, r, qm, g.rv, self.max_iter, rm);
         // The all-zero word is a valid LDPC codeword with a zero CRC: a decoder
         // fed garbage can converge on it. No real MAC PDU is all zeros.
         if crc && bits.iter().any(|&b| b != 0) {
@@ -1014,7 +1033,7 @@ impl PdschWorker {
                 ..fail(sinr)
             };
         }
-        let cb = dlsch::dlsch_cb_llr(&llr, tbs, r, qm, g.rv);
+        let cb = dlsch::dlsch_cb_llr_rm(&llr, tbs, r, qm, g.rv, rm);
         if cb.is_empty() {
             return fail(sinr);
         }

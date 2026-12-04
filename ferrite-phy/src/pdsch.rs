@@ -574,30 +574,17 @@ pub fn dmrs_delay(
     })
 }
 
-/// Invert a 2×2 complex matrix given as `[[a, b], [c, d]]` (row major).
-fn inv2(m: [[Complex32; 2]; 2]) -> Option<[[Complex32; 2]; 2]> {
-    let det = m[0][0] * m[1][1] - m[0][1] * m[1][0];
-    if det.norm_sqr() < 1e-20 {
-        return None;
-    }
-    let inv = Complex32::new(1.0, 0.0) / det;
-    Some([
-        [m[1][1] * inv, -m[0][1] * inv],
-        [-m[1][0] * inv, m[0][0] * inv],
-    ])
-}
-
 /// Multi-antenna, multi-layer PDSCH extraction: `grids[a][l]` is the
 /// resource grid of symbol `l` on receive antenna `a`; `ports` the DM-RS
-/// ports of the layers (type 1, `maxLength = 1`: ports 0/1 share CDM group 0
+/// ports of the layers, up to four (type 1, `maxLength = 1`: ports 0/1 share CDM group 0
 /// with the frequency OCC `[+1, +1]` / `[+1, −1]` over each RE pair, ports
 /// 2/3 the same in group 1, TS 38.211 §7.4.1.1.2). Per RB and layer the
 /// channel of every antenna is estimated from the DM-RS (de-rotated by the
 /// residual-CFO slope measured over every antenna and port),
 /// the noise variance from the spread of the pair estimates, and every data
 /// RE is equalised with a regularised zero-forcing (MMSE) combiner; the
-/// LLRs come out in codeword order (layer 0 then layer 1 of each RE,
-/// TS 38.211 §7.3.1.3).
+/// LLRs come out in codeword order (layer 0, 1, … of each RE, TS 38.211
+/// §7.3.1.3).
 pub fn extract_pdsch_mimo(
     grids: &[Vec<Vec<Complex32>>],
     sc_to_bin: impl Fn(usize) -> usize,
@@ -607,7 +594,7 @@ pub fn extract_pdsch_mimo(
     ports: &[u8],
 ) -> PdschLlrs {
     let n_ant = grids.len();
-    let n_lay = ports.len().clamp(1, 2);
+    let n_lay = ports.len().clamp(1, crate::mimo::MAX_DIM);
     let ports: Vec<u8> = ports.iter().take(n_lay).copied().collect();
     let n_rb = alloc.n_rb;
     let prb = alloc.prbs();
@@ -730,8 +717,8 @@ pub fn extract_pdsch_mimo(
             for rb in 0..n_rb {
                 // H (n_ant × n_lay) of this RB and symbol.
                 let hh = |a: usize, p: usize| havg[(a * n_lay + p) * n_rb + rb] * rot;
-                // G = Hᴴ H + σ² I and its inverse (n_lay ≤ 2).
-                let mut g = [[Complex32::new(0.0, 0.0); 2]; 2];
+                // G = Hᴴ H + σ² I and its inverse (n_lay ≤ 4).
+                let mut g = crate::mimo::zeros();
                 for p in 0..n_lay {
                     for q in 0..n_lay {
                         let mut s = Complex32::new(0.0, 0.0);
@@ -742,16 +729,8 @@ pub fn extract_pdsch_mimo(
                     }
                     g[p][p] += noise;
                 }
-                let ginv = if n_lay == 1 {
-                    [
-                        [Complex32::new(1.0, 0.0) / g[0][0], Complex32::new(0.0, 0.0)],
-                        [Complex32::new(0.0, 0.0), Complex32::new(0.0, 0.0)],
-                    ]
-                } else {
-                    match inv2(g) {
-                        Some(m) => m,
-                        None => continue,
-                    }
+                let Some(ginv) = crate::mimo::inverse(&g, n_lay) else {
+                    continue;
                 };
                 // Per-layer gain: 1 / [G⁻¹]ₚₚ (= |h|² for one layer, one antenna).
                 let gains: Vec<f32> = (0..n_lay)
@@ -764,7 +743,7 @@ pub fn extract_pdsch_mimo(
                     }
                     let bin = sc_to_bin(12 * prb[rb] + k);
                     // z = Hᴴ y, x̂ = G⁻¹ z, unbiased by the diagonal of G⁻¹ Hᴴ H.
-                    let mut z = [Complex32::new(0.0, 0.0); 2];
+                    let mut z = [Complex32::new(0.0, 0.0); crate::mimo::MAX_DIM];
                     for p in 0..n_lay {
                         for a in 0..n_ant {
                             z[p] += hh(a, p).conj() * grids[a][l][bin];
@@ -994,6 +973,116 @@ mod tests {
         };
         assert_eq!(one.data_re_per_prb(), 9 * 12 + 3 * 6);
         assert!(one.is_data_re(2, 1) && !one.is_data_re(2, 0));
+    }
+
+    /// Three and four layers on four antennas: ports 0–3 over both CDM
+    /// groups (two groups without data, so the DM-RS carry the 3 dB boost of
+    /// TS 38.214 Table 4.1-1), a full-rank mixing channel and a residual
+    /// CFO; the MMSE combiner separates every layer and the LLRs come out in
+    /// layer order per RE.
+    #[test]
+    fn mimo_extraction_recovers_four_layers() {
+        let (cell_id, slot, n_rb) = (5u16, 6u32, 6usize);
+        let alloc = PdschAlloc {
+            rb_start: 1,
+            n_rb,
+            bwp_start_crb: 0,
+            dmrs_ref_crb: 0,
+            sym_start: 2,
+            n_sym: 12,
+            dmrs_symbols: vec![2, 11],
+            nof_cdm_groups_without_data: 2,
+            qm: 2,
+            vrb_to_prb: VrbToPrb::NonInterleaved,
+            n_scid: 0,
+            scrambling_id: cell_id,
+        };
+        let prbs = alloc.prbs();
+        let mut seed = 0x4A4Au64;
+        let mut bit = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 33) & 1) as u8
+        };
+        let qpsk = |b0: u8, b1: u8| {
+            let v = |b: u8| if b == 0 { 1.0 } else { -1.0 };
+            Complex32::new(v(b0), v(b1)) * std::f32::consts::FRAC_1_SQRT_2
+        };
+        // A well-conditioned 4×4 mix: dominant diagonal, complex cross terms.
+        let h: Vec<Vec<Complex32>> = (0..4)
+            .map(|a| {
+                (0..4)
+                    .map(|q| {
+                        if a == q {
+                            Complex32::from_polar(1.0, 0.4 * q as f32)
+                        } else {
+                            Complex32::from_polar(0.3, 1.3 * (a + 2 * q) as f32)
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        for n_lay in [3usize, 4] {
+            let mut grids = vec![vec![vec![Complex32::new(0.0, 0.0); 12 * 12]; 14]; 4];
+            let mut tx = Vec::new();
+            for l in alloc.sym_start..alloc.sym_start + alloc.n_sym {
+                let rot = Complex32::from_polar(1.0, 0.2 * l as f32);
+                let dmrs = alloc
+                    .dmrs_symbols
+                    .contains(&l)
+                    .then(|| pdsch_dmrs_sequence(cell_id, 0, slot, l as u32, 6 * 12));
+                for &p in &prbs {
+                    for k in 0..12 {
+                        let x: Vec<Complex32> = if let Some(d) = &dmrs {
+                            // Port q sits on CDM group q/2 (RE offset Δ = q/2)
+                            // with the OCC −1 on k' = 1 for odd ports.
+                            let (n, kp, delta) = (k / 4, (k / 2) % 2, k % 2);
+                            let r = d[6 * p + 2 * n + kp] * std::f32::consts::SQRT_2;
+                            (0..n_lay)
+                                .map(|q| match (q / 2 == delta, q % 2 == 1 && kp == 1) {
+                                    (false, _) => Complex32::new(0.0, 0.0),
+                                    (true, true) => -r,
+                                    (true, false) => r,
+                                })
+                                .collect()
+                        } else if alloc.is_data_re(l, k) {
+                            (0..n_lay)
+                                .map(|_| {
+                                    let (b0, b1) = (bit(), bit());
+                                    tx.extend([b0, b1]);
+                                    qpsk(b0, b1)
+                                })
+                                .collect()
+                        } else {
+                            continue;
+                        };
+                        for (a, g) in grids.iter_mut().enumerate() {
+                            let y: Complex32 = (0..n_lay).map(|q| h[a][q] * x[q]).sum();
+                            g[l][12 * p + k] = y * rot;
+                        }
+                    }
+                }
+            }
+            let ports: Vec<u8> = (0..n_lay as u8).collect();
+            let out = extract_pdsch_mimo(&grids, |sc| sc, &alloc, slot, None, &ports);
+            assert_eq!(out.llrs.len(), tx.len(), "{n_lay} layers");
+            assert_eq!(out.n_data_re, n_rb * alloc.data_re_per_prb());
+            let errors = out
+                .llrs
+                .iter()
+                .zip(&tx)
+                .filter(|(&l, &b)| (l < 0.0) as u8 != b)
+                .count();
+            assert_eq!(errors, 0, "{n_lay} layers: evm {}", out.evm);
+            assert!(out.evm < 0.05, "{n_lay} layers: evm {}", out.evm);
+            assert!(out.dmrs_metric > 0.9, "{n_lay} layers: {}", out.dmrs_metric);
+            assert!(
+                (out.cfo_slope - 0.2).abs() < 0.02,
+                "slope {}",
+                out.cfo_slope
+            );
+        }
     }
 
     /// Two layers on two antennas through a full-rank channel: the per-port
