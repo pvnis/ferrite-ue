@@ -693,6 +693,15 @@ impl PdschWorker {
                     *codebook,
                     *max_rank,
                 );
+                log::debug!(
+                    "CSI {slot} rank search: {} ports, {} rx antennas, ri-restriction {}, noise {:.1} dB below the channel, SE/RB per rank {:.2?} -> ri {}",
+                    codebook.nof_ports(),
+                    views.len(),
+                    max_rank,
+                    -e.noise_rel_db,
+                    e.rank_se,
+                    e.ri,
+                );
                 return Some(CsiIndication {
                     slot,
                     sinr_db: e.sinr_db,
@@ -1024,6 +1033,20 @@ impl PdschWorker {
         let rm = self.cfg.rm_params(g.rnti_kind, g.n_layers);
         let (bits, _conv, crc) =
             dlsch::dlsch_decode_bits(&llr, tbs, r, qm, g.rv, self.max_iter, rm);
+        log::debug!(
+            "pdsch tb {:?} @{}: harq {} ndi {} rv {} layers {} qm {} tbs {} cbs {} crc {} (evm {:.3})",
+            g.rnti_kind,
+            job.slot,
+            g.harq_id,
+            g.ndi,
+            g.rv,
+            g.n_layers,
+            qm,
+            tbs,
+            dlsch::seg_params(tbs, r).c,
+            if crc { "ok" } else { "ko" },
+            px.evm,
+        );
         // The all-zero word is a valid LDPC codeword with a zero CRC: a decoder
         // fed garbage can converge on it. No real MAC PDU is all zeros.
         if crc && bits.iter().any(|&b| b != 0) {

@@ -212,6 +212,12 @@ pub struct CsiEstimate {
     pub cqi: u8,
     pub ri: u8,
     pub pmi: Pmi,
+    /// Mean spectral efficiency (bit/s/Hz per RB) of the best PMI of each
+    /// rank 1–4 (0 for ranks not searched): the margin behind `ri`.
+    pub rank_se: [f32; 4],
+    /// The noise variance relative to the mean channel power per antenna
+    /// and port, in dB (the SNR the rank choice saw is its negative).
+    pub noise_rel_db: f32,
 }
 
 /// Type I single-panel precoder `W` (TS 38.214 §5.2.2.2.1, codebook mode 1)
@@ -369,6 +375,8 @@ pub fn measure_csi_rs_ports(
         cqi: 0,
         ri: 1,
         pmi: Pmi::default(),
+        rank_se: [0.0; 4],
+        noise_rel_db: 0.0,
     };
     let ports = usize::from(codebook.nof_ports());
     let row_ok = matches!((res.row, ports), (CsiRsRow::Row3, 2) | (CsiRsRow::Row4, 4));
@@ -391,6 +399,7 @@ pub fn measure_csi_rs_ports(
     }
     let noise = (noise / n_noise.max(1) as f32).max(sig * 1e-4).max(1e-12);
     let mut best: Option<(f32, u8, Pmi, f32)> = None;
+    let mut rank_se = [0.0f32; 4];
     let top = max_rank
         .clamp(1, crate::mimo::MAX_DIM as u8)
         .min(n_ant.min(ports) as u8);
@@ -414,6 +423,8 @@ pub fn measure_csi_rs_ports(
                     .map(|s| (1.0 + s).log2())
                     .sum::<f32>();
             }
+            let slot_se = &mut rank_se[usize::from(rank) - 1];
+            *slot_se = slot_se.max(se / h.len().max(1) as f32);
             if best.is_none_or(|b| se > b.0) {
                 // Effective SINR for the CQI: the SINR whose capacity is the
                 // mean capacity over RBs and layers (one codeword spans
@@ -434,6 +445,8 @@ pub fn measure_csi_rs_ports(
         cqi: sinr_to_cqi(sinr_db),
         ri,
         pmi,
+        rank_se,
+        noise_rel_db: 10.0 * (noise / sig.max(1e-30)).log10(),
     }
 }
 
