@@ -408,6 +408,12 @@ pub fn run(
                             let crnti = c as u16;
                             for pdu in req.pdus {
                                 let t_build = std::time::Instant::now();
+                                if let UlTtiPdu::Pucch { resource, uci, .. } = &pdu {
+                                    log::debug!("pucch @{}: resource {resource:?} harq-ack {:?} sr {:?} csi1 {} bits", req.slot, uci.harq_ack, uci.sr, uci.csi1.len());
+                                }
+                                if let UlTtiPdu::Pusch { grant, uci, .. } = &pdu {
+                                    log::debug!("pusch @{}: rb {}+{} harq-ack {:?} csi1 {} bits", req.slot, grant.prb_start, grant.n_prb, uci.harq_ack, uci.csi1.len());
+                                }
                                 let built = match &pdu {
                                     UlTtiPdu::Prach { occasion, preamble, power_dbm } => b.prach(&clock, occasion, *preamble, *power_dbm),
                                     UlTtiPdu::Pusch { grant, tb, uci, power_dbm } => b.pusch(&clock, grant, tb, uci, *power_dbm),
