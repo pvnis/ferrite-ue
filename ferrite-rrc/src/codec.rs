@@ -812,6 +812,9 @@ pub fn apply_cell_group_bwp(
         }
     }
     phy.pdsch.nof_harq_processes = c.nrof_harq_processes_for_pdsch();
+    if let Some(p) = c.pdsch_serving_cell_config() {
+        phy.pdsch.max_mimo_layers = p.max_mimo_layers;
+    }
 
     // --- NZP CSI-RS (rate matching + TRS/CQI measurement) and periodic reports.
     if let Some(m) = c.csi_meas_config() {
@@ -1607,7 +1610,10 @@ pub fn encode_reconfiguration_complete(tid: u8) -> Vec<u8> {
     .encode()
 }
 
-pub fn encode_ue_capability_information(tid: u8, bands: &[u16]) -> Vec<u8> {
+/// `UECapabilityInformation` with the `UE-NR-Capability` of this UE:
+/// `bands`, 256-QAM both ways, DRX, and `pdsch_max_layers` PDSCH layers
+/// (feature sets; 1 leaves them out).
+pub fn encode_ue_capability_information(tid: u8, bands: &[u16], pdsch_max_layers: u8) -> Vec<u8> {
     let bands: Vec<u16> = if bands.is_empty() {
         vec![78]
     } else {
@@ -1620,6 +1626,7 @@ pub fn encode_ue_capability_information(tid: u8, bands: &[u16]) -> Vec<u8> {
         pdsch_256qam_fr1: true,
         pusch_256qam: true,
         drx: true,
+        pdsch_max_layers,
     }
     .encode();
     rrc::UlDcchMessage::UeCapabilityInformation(rrc::UeCapabilityInformation {

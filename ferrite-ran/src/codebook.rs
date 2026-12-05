@@ -125,8 +125,8 @@ impl Codebook {
         PmiSizes { i11, i12, i13, i2 }
     }
 
-    /// The values each field takes at `rank` (ranks 1 and 2; what a UE with
-    /// at most two receive antennas searches). `None` otherwise.
+    /// The values each field takes at `rank` (ranks 1–4; ranks 3–4 for
+    /// fewer than 16 ports, TS 38.214 Table 5.2.2.2.1-4). `None` otherwise.
     pub fn pmi_ranges(&self, rank: u8) -> Option<PmiRanges> {
         match *self {
             Codebook::OnePort => None,
@@ -154,6 +154,17 @@ impl Codebook {
                         i13: if n1 == 2 && n2 == 1 { 2 } else { 4 },
                         i2: 2,
                     }),
+                    3 | 4 if 2 * n1 * n2 < 16 => Some(PmiRanges {
+                        i11,
+                        i12,
+                        // Table 5.2.2.2.1-4: the columns the table fills.
+                        i13: match (n1, n2) {
+                            (2, 1) => 1,
+                            (4, 1) | (2, 2) => 3,
+                            _ => 4,
+                        },
+                        i2: 2,
+                    }),
                     _ => None,
                 }
             }
@@ -175,6 +186,25 @@ impl Codebook {
         } else {
             // N1 > N2 > 1.
             [(0, 0), (o1, 0), (0, o2), (2 * o1, 0)][i13.min(3)]
+        }
+    }
+}
+
+impl Codebook {
+    /// `(k1, k2)` of the second beam at ranks 3 and 4 with fewer than 16
+    /// ports (TS 38.214 Table 5.2.2.2.1-4; OCUDU's
+    /// `get_k1_and_k2_3_4_layers`).
+    pub fn rank34_offsets(&self, i13: u8) -> (usize, usize) {
+        let Some((_, n2, o1, o2)) = self.panel() else {
+            return (0, 0);
+        };
+        let i13 = usize::from(i13);
+        if n2 == 1 {
+            // N1 = 2: i1,3 = 0 only; N1 = 4: 0..=2; N1 = 6: 0..=3.
+            ((i13 + 1) * o1, 0)
+        } else {
+            // N1 = 2, N2 = 2: 0..=2; N1 = 3, N2 = 2: 0..=3.
+            [(o1, 0), (0, o2), (o1, o2), (2 * o1, 0)][i13.min(3)]
         }
     }
 }
@@ -216,8 +246,18 @@ mod tests {
         let r = FOUR.pmi_ranges(2).unwrap();
         assert_eq!((r.i11, r.i12, r.i13, r.i2), (8, 1, 2, 2));
         assert_eq!(FOUR.rank2_offsets(1), (4, 0));
+        let r = FOUR.pmi_ranges(3).unwrap();
+        assert_eq!((r.i11, r.i12, r.i13, r.i2), (8, 1, 1, 2));
+        assert_eq!(FOUR.pmi_ranges(4), FOUR.pmi_ranges(3));
+        assert_eq!(FOUR.rank34_offsets(0), (4, 0));
+        let eight = Codebook::SinglePanel { n1: 4, n2: 1 };
+        assert_eq!(eight.pmi_ranges(3).unwrap().i13, 3);
+        assert_eq!(eight.rank34_offsets(2), (12, 0));
+        let two_two = Codebook::SinglePanel { n1: 2, n2: 2 };
+        assert_eq!(two_two.rank34_offsets(1), (0, 4));
+        assert_eq!(Codebook::SinglePanel { n1: 4, n2: 2 }.pmi_ranges(3), None);
         // Every value of the search space fits its field.
-        for rank in 1..=2 {
+        for rank in 1..=4 {
             let (s, r) = (FOUR.pmi_sizes(rank), FOUR.pmi_ranges(rank).unwrap());
             for (bits, n) in [(s.i11, r.i11), (s.i12, r.i12), (s.i13, r.i13), (s.i2, r.i2)] {
                 assert!(

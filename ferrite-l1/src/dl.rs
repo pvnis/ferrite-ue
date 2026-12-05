@@ -533,6 +533,24 @@ pub struct WorkerConfig {
     /// (measurement, period, offset, (codebook, highest rank)).
     pub csi_meas: Vec<(csi::CsiRsMeasurement, u32, u32, (Codebook, u8))>,
     pub csi_rate_match_enabled: bool,
+    /// `TBS_LBRM` (bits) of the UE's C-/TC-RNTI PDSCHs: from `maxMIMO-Layers`
+    /// once configured, else OCUDU's default (TS 38.212 §5.4.2.1).
+    pub tbs_lbrm_bits: usize,
+}
+
+impl WorkerConfig {
+    /// Rate-matching parameters of a PDSCH for `kind` with `n_layers` layers:
+    /// the UE's `TBS_LBRM` for its own PDSCHs, the default for broadcast ones
+    /// (SI, paging, RAR), as OCUDU's scheduler sets them.
+    fn rm_params(&self, kind: RntiKind, n_layers: u8) -> dlsch::RmParams {
+        dlsch::RmParams {
+            n_layers: usize::from(n_layers.max(1)),
+            tbs_lbrm: Some(match kind {
+                RntiKind::C | RntiKind::Tc => self.tbs_lbrm_bits,
+                _ => dlsch::TBS_LBRM_DEFAULT_BITS,
+            }),
+        }
+    }
 }
 
 struct SoftBuffer {
@@ -674,6 +692,15 @@ impl PdschWorker {
                     slot.slot as u32,
                     *codebook,
                     *max_rank,
+                );
+                log::debug!(
+                    "CSI {slot} rank search: {} ports, {} rx antennas, ri-restriction {}, noise {:.1} dB below the channel, SE/RB per rank {:.2?} -> ri {}",
+                    codebook.nof_ports(),
+                    views.len(),
+                    max_rank,
+                    -e.noise_rel_db,
+                    e.rank_se,
+                    e.ri,
                 );
                 return Some(CsiIndication {
                     slot,
@@ -862,7 +889,7 @@ impl PdschWorker {
             cfo_residual_hz: cfo,
         });
         log::debug!(
-            "pdsch {:?} {} @{}: rb {}+{} (bwp {} ref {}) sym {}+{} dmrs {:?} cdm {} layers {} ports {:?} ant {} qm {} tbs {} data-re {} rm {} skipped {} of {} patterns dmrs-metric {:.2} evm {:.2} (extracted {:.2} ms after queueing)",
+            "pdsch {:?} {} @{}: rb {}+{} (bwp {} ref {}) sym {}+{} dmrs {:?} cdm {} layers {} ports {:?} ant {} qm {} tbs {} data-re {} rm {} skipped {} REs ({} patterns) dmrs-metric {:.2} evm {:.2} (extracted {:.2} ms after queueing)",
             g.rnti_kind, g.rnti.0, job.slot, alloc.rb_start, alloc.n_rb, bwp_start, dmrs_ref, alloc.sym_start, alloc.n_sym, alloc.dmrs_symbols, alloc.nof_cdm_groups_without_data, n_layers, g.dmrs_ports, grids_all.len(), alloc.qm, g.tbs_bits, px.llrs.len() / alloc.qm.max(1), rm_enabled, skipped.get(), patterns.len(), px.dmrs_metric, px.evm, job.queued.elapsed().as_secs_f64() * 1e3
         );
         if log::log_enabled!(log::Level::Trace) && px.evm > 0.2 {
@@ -976,6 +1003,15 @@ impl PdschWorker {
             log::trace!("  sym {l} rb0 eq: {}", ys.join(" "));
         }
         if px.dmrs_metric < 0.3 {
+            log::debug!(
+                "pdsch tb {:?} @{}: harq {} rv {} not decoded: dmrs-metric {:.2} below 0.3 (evm {:.3})",
+                g.rnti_kind,
+                job.slot,
+                g.harq_id,
+                g.rv,
+                px.dmrs_metric,
+                px.evm
+            );
             return fail(sinr);
         }
         let mut llr = px.llrs;
@@ -1003,8 +1039,29 @@ impl PdschWorker {
         let qm = g.mcs.qm as usize;
         let key = (HarqSpace::of(g.rnti_kind), g.harq_id);
         // Standalone decode first (fast path); then soft-combine for retransmissions.
+        let rm = self.cfg.rm_params(g.rnti_kind, g.n_layers);
         let (bits, _conv, crc) =
-            dlsch::dlsch_decode_single_bits(&llr, tbs, r, qm, g.rv, self.max_iter);
+            dlsch::dlsch_decode_bits(&llr, tbs, r, qm, g.rv, self.max_iter, rm);
+        log::debug!(
+            "pdsch tb {:?} @{}: harq {} ndi {} rv {} layers {} qm {} tbs {} cbs {} crc {} (evm {:.3})",
+            g.rnti_kind,
+            job.slot,
+            g.harq_id,
+            g.ndi,
+            g.rv,
+            g.n_layers,
+            qm,
+            tbs,
+            dlsch::seg_params(tbs, r).c,
+            match (crc, bits.iter().any(|&b| b != 0)) {
+                (true, true) => "ok",
+                // The all-zero word passes the CRC: a decoder with too few
+                // reliable bits converges on it (rejected below).
+                (true, false) => "ko (all-zero word)",
+                (false, _) => "ko",
+            },
+            px.evm,
+        );
         // The all-zero word is a valid LDPC codeword with a zero CRC: a decoder
         // fed garbage can converge on it. No real MAC PDU is all zeros.
         if crc && bits.iter().any(|&b| b != 0) {
@@ -1014,7 +1071,7 @@ impl PdschWorker {
                 ..fail(sinr)
             };
         }
-        let cb = dlsch::dlsch_cb_llr(&llr, tbs, r, qm, g.rv);
+        let cb = dlsch::dlsch_cb_llr_rm(&llr, tbs, r, qm, g.rv, rm);
         if cb.is_empty() {
             return fail(sinr);
         }

@@ -374,7 +374,25 @@ impl AckBook {
     /// `total_dai` (from a DCI 0_1 UL grant, (count−1) mod 4) can extend the size.
     pub fn take(&mut self, ack_slot: SlotPoint, total_dai: Option<u8>) -> Vec<u8> {
         let entries = self.slots.remove(&ack_slot.index()).unwrap_or_default();
-        codebook_from(&entries, total_dai)
+        let bits = codebook_from(&entries, total_dai);
+        if log::log_enabled!(log::Level::Debug) {
+            let booked: Vec<String> = entries
+                .iter()
+                .map(|e| {
+                    let r = match e.ack {
+                        Some(true) => "ack",
+                        Some(false) => "nack",
+                        None => "pending",
+                    };
+                    format!("{} h{} dai{} {r}", e.pdsch_slot, e.harq_id, e.dai)
+                })
+                .collect();
+            log::debug!(
+                "HARQ-ACK codebook {ack_slot} (t-dai {total_dai:?}): [{}] -> {bits:?}",
+                booked.join(", ")
+            );
+        }
+        bits
     }
 
     /// Drop codebooks whose ACK slot is already in the past.

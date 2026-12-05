@@ -2,8 +2,10 @@
 # (`nof_antennas_dl: 4`, one ZMQ TX port per antenna, no `max_rank`, so the
 # CSI ri-Restriction allows ranks 1-4): the 4-port CSI test cell. OCUDU then
 # configures a 4-port NZP-CSI-RS (row 4) and the Type I single-panel codebook
-# with N1,N2 = 2,1. The UE has two receive antennas, so the four TX ports go
-# through ferrite-chanem (a 2x4 channel; `scripts/lab.sh T8` always uses it).
+# with N1,N2 = 2,1. `scripts/lab.sh T8` runs the UE with two receive antennas
+# (a 2x4 channel through ferrite-chanem, up to rank 2); `scripts/lab.sh T9`
+# with four (4x4, up to rank 4 and four PDSCH layers: the UE advertises four
+# MIMO layers in its capability, which OCUDU needs to schedule more than one).
 #
 # Copy of ocudu-pavo configs/gnb_zmq_tdd_n78_10mhz.yml, retuned so it coexists
 # with other gNBs on this host:
@@ -77,7 +79,7 @@ cell_cfg:
  nof_antennas_dl: 4
  pdsch:
   # No max_rank: up to four layers by configuration (ri-Restriction 1111);
-  # the two-antenna UE reports at most rank 2.
+  # a two-antenna UE (T8) reports at most rank 2, a four-antenna one (T9) 4.
   # The 64-QAM MCS table; no MCS cap (link adaptation runs from the UE's
   # CQI, 64-QAM both ways).
   mcs_table: qam64

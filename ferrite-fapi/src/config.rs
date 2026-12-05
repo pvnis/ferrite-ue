@@ -371,6 +371,10 @@ pub struct PdschConfig {
     pub nof_harq_processes: u8,
     /// ZP/NZP CSI-RS resources the PDSCH is rate-matched around.
     pub csi_rs_rate_match: Vec<CsiRsResource>,
+    /// `maxMIMO-Layers` (PDSCH-ServingCellConfig): with it the gNB rate
+    /// matches every PDSCH to the limited buffer of `TBS_LBRM` (TS 38.212
+    /// §5.4.2.1); without it OCUDU assumes its default `TBS_LBRM`.
+    pub max_mimo_layers: Option<u8>,
 }
 
 /// `PUSCH-Config` (dedicated) subset.

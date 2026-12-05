@@ -16,6 +16,7 @@ pub use ferrite_ran::tbs as pdsch_params;
 pub use ferrite_ran::{dmrs, mcs, prach_config, prach_tables};
 pub mod coreset0;
 pub mod csi;
+pub mod mimo;
 pub mod numerology;
 pub mod ofdm;
 pub mod pdcch;

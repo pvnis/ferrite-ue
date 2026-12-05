@@ -2227,6 +2227,11 @@ pub enum AccessStratumRelease {
     Rel18 = 3,
 }
 
+/// The per-carrier feature set alternatives the capability offers, as
+/// `(feature set id, SubcarrierSpacing index, FR1 SupportedBandwidth index)`:
+/// 15 kHz up to 50 MHz and 30 kHz up to 100 MHz (FR1's widest per SCS).
+const FEATURE_SET_SCS: [(u32, u32, u32); 2] = [(1, 0, 7), (2, 1, 10)];
+
 /// A minimal `UE-NR-Capability` (TS 38.331 §6.3.3): the access stratum release, an empty
 /// `PDCP-Parameters` (no ROHC profiles, `maxNumberROHC-ContextSessions = cs2`), an empty
 /// `PHY-Parameters`, and `RF-Parameters { supportedBandListNR }` listing `supported_band_list_nr`
@@ -2243,6 +2248,12 @@ pub struct UeNrCapability {
     /// `mac-Parameters.mac-ParametersXDD-Diff { longDRX-Cycle, shortDRX-Cycle }`:
     /// connected-mode DRX supported (the gNB configures DRX only then).
     pub drx: bool,
+    /// `maxNumberMIMO-LayersPDSCH` (2 or 4; 1 = no feature sets, the
+    /// single-layer default). Above 1 the capability carries `featureSets`,
+    /// `featureSetCombinations` and a single-band `BandCombination` per band
+    /// that point at them: a gNB reads the PDSCH layer limit from there
+    /// (OCUDU's `decode_pdsch_max_rank`) and schedules one layer without it.
+    pub pdsch_max_layers: u8,
 }
 
 impl UeNrCapability {
@@ -2254,8 +2265,11 @@ impl UeNrCapability {
         // fdd-Add-UE-NR-Capabilities, tdd-Add-UE-NR-Capabilities, fr1-Add-UE-NR-Capabilities,
         // fr2-Add-UE-NR-Capabilities, featureSets, featureSetCombinations,
         // lateNonCriticalExtension, nonCriticalExtension), no extension marker.
+        let feature_sets = self.pdsch_max_layers > 1;
         let mut opts = [false; 11];
         opts[1] = self.drx; // mac-Parameters
+        opts[7] = feature_sets; // featureSets
+        opts[8] = feature_sets; // featureSetCombinations
         w.opt_bits(&opts);
         w.enu_ext(self.access_stratum_release as u32, 8);
         // PDCP-Parameters ::= SEQUENCE { supportedROHC-Profiles SEQUENCE { 10 × BOOLEAN },
@@ -2288,7 +2302,7 @@ impl UeNrCapability {
         // RF-Parameters ::= SEQUENCE { supportedBandListNR SEQUENCE (SIZE (1..maxBands)) OF BandNR,
         // supportedBandCombinationList OPTIONAL, appliedFreqBandListFilter OPTIONAL, ... }
         w.bit(false);
-        w.opt_bits(&[false, false]);
+        w.opt_bits(&[feature_sets, false]);
         w.seq_of(&self.supported_band_list_nr, 1, 1024, |w, &band| {
             // BandNR ::= SEQUENCE { bandNR FreqBandIndicatorNR, 14 OPTIONALs, ... }:
             // the 10th optional is pusch-256QAM ENUMERATED {supported}.
@@ -2298,7 +2312,84 @@ impl UeNrCapability {
             w.opt_bits(&opts);
             w.uint(band as u32, 1, 1024);
         });
+        if feature_sets {
+            // BandCombinationList ::= SEQUENCE (SIZE (1..maxBandComb = 65536)) OF
+            // BandCombination ::= SEQUENCE { bandList SEQUENCE (SIZE (1..32)) OF
+            // BandParameters, featureSetCombination INTEGER (0..1024), 5 OPTIONALs }
+            // (no extension marker): one single-band combination per band, all
+            // on feature set combination 0. An upper bound of 64K or more
+            // takes the unconstrained length determinant (X.691 §11.9.4.2):
+            // one octet below 128 entries.
+            let n = self.supported_band_list_nr.len().min(127);
+            w.bits(n as u64, 8);
+            for &band in &self.supported_band_list_nr[..n] {
+                w.opt_bits(&[false; 5]);
+                w.seq_of(&[band], 1, 32, |w, &band| {
+                    // BandParameters ::= CHOICE { eutra, nr SEQUENCE { bandNR,
+                    // ca-BandwidthClassDL-NR OPTIONAL, ca-BandwidthClassUL-NR OPTIONAL } }
+                    w.bits(1, 1);
+                    w.opt_bits(&[false, false]);
+                    w.uint(u32::from(band), 1, 1024);
+                });
+                w.uint(0, 0, 1024);
+            }
+            self.encode_feature_sets(&mut w);
+            // featureSetCombinations SEQUENCE (SIZE (1..1024)) OF FeatureSetCombination
+            // ::= SEQUENCE (SIZE (1..32)) OF FeatureSetsPerBand ::= SEQUENCE (SIZE
+            // (1..128)) OF FeatureSet ::= CHOICE { eutra, nr SEQUENCE {
+            // downlinkSetNR INTEGER (0..1024), uplinkSetNR INTEGER (0..1024) } }:
+            // one combination, one band, the per-SCS alternatives.
+            w.seq_of(&[()], 1, 1024, |w, _| {
+                w.seq_of(&[()], 1, 32, |w, _| {
+                    w.seq_of(&FEATURE_SET_SCS, 1, 128, |w, &(id, _, _)| {
+                        w.bits(1, 1);
+                        w.uint(id, 0, 1024);
+                        w.uint(id, 0, 1024);
+                    });
+                });
+            });
+        }
         w.finish()
+    }
+
+    /// `FeatureSets ::= SEQUENCE { featureSetsDownlink, featureSetsDownlinkPerCC,
+    /// featureSetsUplink, featureSetsUplinkPerCC (all OPTIONAL), ... }`: one
+    /// downlink and one uplink feature set per [`FEATURE_SET_SCS`] entry, each
+    /// with one per-CC set of that subcarrier spacing and bandwidth.
+    fn encode_feature_sets(&self, w: &mut BitWriter) {
+        w.bit(false);
+        w.opt_bits(&[true; 4]);
+        // FeatureSetDownlink ::= SEQUENCE { featureSetListPerDownlinkCC SEQUENCE
+        // (SIZE (1..32)) OF INTEGER (1..1024), 18 OPTIONALs } (no extension).
+        w.seq_of(&FEATURE_SET_SCS, 1, 1024, |w, &(id, _, _)| {
+            w.opt_bits(&[false; 18]);
+            w.seq_of(&[id], 1, 32, |w, &id| w.uint(id, 1, 1024));
+        });
+        // FeatureSetDownlinkPerCC ::= SEQUENCE { supportedSubcarrierSpacingDL,
+        // supportedBandwidthDL CHOICE { fr1 ENUMERATED (11), fr2 }, channelBW-90mhz
+        // OPTIONAL, maxNumberMIMO-LayersPDSCH ENUMERATED { twoLayers, fourLayers,
+        // eightLayers } OPTIONAL, supportedModulationOrderDL OPTIONAL }.
+        let layers = if self.pdsch_max_layers >= 4 { 1 } else { 0 };
+        w.seq_of(&FEATURE_SET_SCS, 1, 1024, |w, &(_, scs, bw)| {
+            w.opt_bits(&[false, true, false]);
+            w.enu(scs, 8);
+            w.bits(0, 1);
+            w.enu(bw, 11);
+            w.enu(layers, 3);
+        });
+        // FeatureSetUplink ::= SEQUENCE { featureSetListPerUplinkCC, 11 OPTIONALs }.
+        w.seq_of(&FEATURE_SET_SCS, 1, 1024, |w, &(id, _, _)| {
+            w.opt_bits(&[false; 11]);
+            w.seq_of(&[id], 1, 32, |w, &id| w.uint(id, 1, 1024));
+        });
+        // FeatureSetUplinkPerCC ::= SEQUENCE { supportedSubcarrierSpacingUL,
+        // supportedBandwidthUL, 4 OPTIONALs }.
+        w.seq_of(&FEATURE_SET_SCS, 1, 1024, |w, &(_, scs, bw)| {
+            w.opt_bits(&[false; 4]);
+            w.enu(scs, 8);
+            w.bits(0, 1);
+            w.enu(bw, 11);
+        });
     }
 
     /// Decode the minimal form produced by [`Self::encode`]: any optional feature
@@ -2362,6 +2453,7 @@ impl UeNrCapability {
             pdsch_256qam_fr1: false,
             pusch_256qam: false,
             drx,
+            pdsch_max_layers: 1,
         })
     }
 }
@@ -2437,6 +2529,7 @@ mod tests {
             pdsch_256qam_fr1: false,
             pusch_256qam: false,
             drx: false,
+            pdsch_max_layers: 1,
         };
         let bytes = cap.encode();
         assert_eq!(bytes, vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0x9a]);
@@ -2447,6 +2540,7 @@ mod tests {
             pdsch_256qam_fr1: false,
             pusch_256qam: false,
             drx: false,
+            pdsch_max_layers: 1,
         };
         assert_eq!(UeNrCapability::decode(&multi.encode()).unwrap(), multi);
         // mac-Parameters with long + short DRX: 2 + 1 + 6 extra bits after PDCP-Parameters.
@@ -2472,6 +2566,32 @@ mod tests {
             "4882028000000000000000002680"
         );
         assert_eq!(UlDcchMessage::decode(&m.encode()).unwrap(), m);
+    }
+
+    /// Feature sets with `maxNumberMIMO-LayersPDSCH`: byte for byte what
+    /// OCUDU's ASN.1 library packs for the same content (its `ue_nr_cap_s`,
+    /// built and packed by `target/ucap-check`), which OCUDU's DU decodes
+    /// to `pdsch_max_rank` 4 (or 2) on every listed band.
+    #[test]
+    fn ue_nr_capability_with_mimo_layers_matches_ocudu() {
+        let cap = |bands: Vec<u16>, layers| UeNrCapability {
+            access_stratum_release: AccessStratumRelease::Rel15,
+            supported_band_list_nr: bands,
+            pdsch_256qam_fr1: true,
+            pusch_256qam: true,
+            drx: true,
+            pdsch_max_layers: layers,
+        };
+        let hex = |c: UeNrCapability| ferrite_common::hex(&c.encode()).replace(' ', "");
+        assert_eq!(hex(cap(vec![78], 1)), "400000000460840000020268");
+        assert_eq!(
+            hex(cap(vec![78], 4)),
+            "418000000460848000020268080104d000f004000000000000000100503a8a900400000000000040100702a00000600400c01002"
+        );
+        assert_eq!(
+            hex(cap(vec![78, 48], 2)),
+            "4180000004608480100202680100bc080082680000205e001e008000000000000000200a07115000800000000000080200e05400000c008018020040"
+        );
     }
 
     #[test]
