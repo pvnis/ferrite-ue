@@ -404,7 +404,7 @@ fn delay_domain_noise(h: &[Vec<Vec<Complex32>>], n_ant: usize, ports: usize) -> 
 /// 38.211 §7.4.1.5.3). Per RB, antenna and CDM group the two port channels
 /// come from despreading `w_f = [+1, ±1]`; the noise variance comes from
 /// the delay domain of every (antenna, port) estimate
-/// ([`delay_domain_noise`]; capped at 30 dB SNR). The per-layer SINRs are the post-MMSE values of the
+/// (`delay_domain_noise`; capped at 30 dB SNR). The per-layer SINRs are the post-MMSE values of the
 /// precoded channel (the MRC gain at rank 1); the CQI maps the
 /// capacity-equivalent SINR of the chosen rank and PMI. `max_rank` caps the
 /// rank (`ri-Restriction`); so do the receive antennas (up to four) and the
