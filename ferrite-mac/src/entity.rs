@@ -21,7 +21,7 @@ use crate::{
 };
 use ferrite_common::{Rnti, RntiKind, SlotPoint};
 use ferrite_fapi::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 /// Events MAC reports to RRC.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -115,8 +115,8 @@ pub struct MacEntity {
     /// The slot of the Msg3 handed to the PHY, which is not in
     /// `pending_pusch`: no PUCCH goes out in it (an SR there replaced Msg3).
     msg3_slot: Option<SlotPoint>,
-    /// Latest CSI measurement and the slot it was taken in.
-    latest_csi: Option<(CsiValues, SlotPoint)>,
+    /// The latest CSI measurements, oldest first, with the slot of their CSI-RS.
+    csi_history: VecDeque<(CsiValues, SlotPoint)>,
     /// Rank and PMI from the latest multi-port CSI-RS measurement; a
     /// single-port (TRS) measurement updates the CQI but keeps these.
     csi_rank: Option<(u8, Pmi)>,
@@ -184,7 +184,7 @@ impl MacEntity {
             positive_srs: 0,
             pending_pusch: BTreeMap::new(),
             msg3_slot: None,
-            latest_csi: None,
+            csi_history: VecDeque::new(),
             csi_rank: None,
             tci_codepoints: Vec::new(),
             crnti_ce_pending: false,
@@ -369,7 +369,7 @@ impl MacEntity {
         self.ul_harq.reset();
         self.ack_book = AckBook::default();
         self.pending_pusch.clear();
-        self.latest_csi = None;
+        self.csi_history.clear();
         self.csi_rank = None;
         self.tci_codepoints.clear();
         self.bsr.cancel();
@@ -624,19 +624,17 @@ impl MacEntity {
         // CSI report occasion? Not outside DRX Active Time (§5.7).
         // Every configured occasion carries a report (the gNB decodes one there
         // whatever we do; leaving it out of a PUSCH breaks that PUSCH's data):
-        // the latest measurement, which by the time the slot is built may be
-        // older than the CSI-RS just before it (the CSI reference resource is
-        // ≥ 4·2^μ slots before the report anyway, TS 38.214 §5.2.2.5), or
-        // CQI 0 ("out of range") before the first one.
+        // the latest measurement of a CSI-RS no later than the CSI reference
+        // resource, 4·2^μ slots before the report (TS 38.214 §5.2.2.5), or
+        // CQI 0 ("out of range") before the first one. A later CSI-RS may come
+        // from another transmission point of a multi-TRP cell, and the gNB
+        // takes the report for the one at the reference resource.
         let csi: Option<(Vec<u8>, u8)> = if self.cfg.csi_enabled && self.drx.is_active() {
-            let v = self.latest_csi.map_or(
-                CsiValues {
-                    cqi: 0,
-                    ri: 1,
-                    pmi: Pmi::default(),
-                },
-                |(v, _)| v,
-            );
+            let v = csi_at_reference(&self.csi_history, target).unwrap_or(CsiValues {
+                cqi: 0,
+                ri: 1,
+                pmi: Pmi::default(),
+            });
             self.cfg
                 .csi_reports
                 .iter()
@@ -1233,6 +1231,34 @@ impl MacEntity {
 }
 
 /// 4-bit wideband CQI, MSB first.
+/// CSI measurements kept for the report occasions: enough to reach back to
+/// the reference resource with CSI-RS every slot.
+const CSI_HISTORY: usize = 16;
+
+/// Remember a measurement of the CSI-RS in `slot`, dropping the oldest past
+/// [`CSI_HISTORY`].
+fn record_csi(history: &mut VecDeque<(CsiValues, SlotPoint)>, v: CsiValues, slot: SlotPoint) {
+    if history.len() == CSI_HISTORY {
+        history.pop_front();
+    }
+    history.push_back((v, slot));
+}
+
+/// The measurement a report in `report` carries: the latest of a CSI-RS no
+/// later than the CSI reference resource, 4·2^μ slots before the report
+/// (TS 38.214 §5.2.2.5). None before the first such measurement.
+fn csi_at_reference(
+    history: &VecDeque<(CsiValues, SlotPoint)>,
+    report: SlotPoint,
+) -> Option<CsiValues> {
+    let n_csi_ref = 4i64 << report.mu();
+    history
+        .iter()
+        .rev()
+        .find(|(_, slot)| report.diff(slot) >= n_csi_ref)
+        .map(|(v, _)| *v)
+}
+
 /// Fold a CSI indication into the report values: a multi-port measurement
 /// sets the rank / PMI (remembered in `rank`), a single-port one carries the
 /// CQI only and keeps the last multi-port rank / PMI (rank 1 if none yet).
@@ -1318,7 +1344,7 @@ impl MacEntity {
             PhyToMac::RxData(d) => self.on_rx_data(d, phy, upper),
             PhyToMac::Csi(c) => {
                 let v = merge_csi(&mut self.csi_rank, &c);
-                self.latest_csi = Some((v, c.slot));
+                record_csi(&mut self.csi_history, v, c.slot);
             }
             PhyToMac::Rach(r) => {
                 let acts = self.ra.on_prach_sent(r.slot);
@@ -1372,6 +1398,45 @@ mod csi_report_tests {
         assert_eq!((v.cqi, v.ri, v.pmi), (13, 2, p(1)));
         let v = merge_csi(&mut rank, &ind(14, 1, p(3), 2));
         assert_eq!((v.cqi, v.ri, v.pmi), (14, 1, p(3)));
+    }
+
+    /// A report carries the measurement at the CSI reference resource
+    /// (4·2^μ = 8 slots before it at 30 kHz), not a later CSI-RS: in the
+    /// twin's multi-TRP cell the CSI-RS 6 slots before the report is the
+    /// other transmission point's.
+    #[test]
+    fn report_uses_the_csi_reference_resource() {
+        let nm = ferrite_common::Numerology::from_scs_khz(30).unwrap();
+        let at = |frame, slot| SlotPoint::new(nm, frame, slot);
+        let v = |cqi| CsiValues {
+            cqi,
+            ri: 1,
+            pmi: p(0),
+        };
+        let mut h = VecDeque::new();
+        // Nothing measured, or only too late a CSI-RS: no report values.
+        assert_eq!(csi_at_reference(&h, at(10, 13)), None);
+        record_csi(&mut h, v(7), at(10, 7));
+        assert_eq!(csi_at_reference(&h, at(10, 13)), None);
+        // TP0's CSI-RS in frame 9, TP1's in frame 10: the frame-10 report
+        // at slot 13 carries TP0's; exactly 8 slots back still counts.
+        let mut h = VecDeque::new();
+        record_csi(&mut h, v(4), at(9, 7));
+        record_csi(&mut h, v(11), at(10, 7));
+        assert_eq!(csi_at_reference(&h, at(10, 13)).map(|c| c.cqi), Some(4));
+        assert_eq!(csi_at_reference(&h, at(10, 15)).map(|c| c.cqi), Some(11));
+        // Across the SFN wrap.
+        let mut h = VecDeque::new();
+        record_csi(&mut h, v(5), at(1023, 15));
+        record_csi(&mut h, v(6), at(0, 2));
+        assert_eq!(csi_at_reference(&h, at(0, 5)).map(|c| c.cqi), Some(5));
+        // The history keeps the newest CSI_HISTORY measurements.
+        let mut h = VecDeque::new();
+        for i in 0..CSI_HISTORY as u16 + 4 {
+            record_csi(&mut h, v(i as u8), at(20, i));
+        }
+        assert_eq!(h.len(), CSI_HISTORY);
+        assert_eq!(h.front().map(|(c, _)| c.cqi), Some(4));
     }
 
     fn cfg(q: Q, ports: u8, ranks: &[u8]) -> crate::CsiReportMacConfig {
