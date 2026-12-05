@@ -77,6 +77,8 @@ pub const LCID_SCELL_ACT_1: u8 = 58;
 pub const LCID_SCELL_ACT_4: u8 = 57;
 /// DL-SCH: Duplication activation.
 pub const LCID_DUP_ACT: u8 = 56;
+/// DL-SCH: TCI States Activation/Deactivation for UE-specific PDSCH (§6.1.3.14).
+pub const LCID_TCI_STATES_ACT_PDSCH: u8 = 53;
 /// Padding (both directions).
 pub const LCID_PADDING: u8 = 63;
 

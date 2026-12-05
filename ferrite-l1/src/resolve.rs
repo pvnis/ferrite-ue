@@ -72,6 +72,15 @@ impl DciResolver {
             .search_spaces
             .iter()
             .any(|s| s.kind == SearchSpaceKind::UeSpecificFallback);
+        // TS 38.212 §7.3.1.2.2: the 3-bit TCI field is in a DCI 1_1 sent on
+        // a CORESET with `tci-PresentInDCI`; 1_1 is monitored in the
+        // non-fallback UE-specific search spaces, so their CORESETs decide.
+        sc.tci_present = cfg
+            .search_spaces
+            .iter()
+            .filter(|s| s.kind == SearchSpaceKind::UeSpecificNonFallback)
+            .filter_map(|s| cfg.coresets.iter().find(|c| c.id == s.coreset_id))
+            .any(|c| c.tci_present_in_dci);
         sc.harq_ack_codebook = if cfg.harq_codebook_dynamic {
             HarqAckCodebook::Dynamic
         } else {
@@ -785,6 +794,53 @@ mod tests {
             "no 1_1 before the dedicated configuration"
         );
         assert_eq!(r.msg3_delta, 3, "Δ for 30 kHz (Table 6.1.2.1.1-5)");
+    }
+
+    /// `tci-PresentInDCI` on the CORESET of the 0_1/1_1 search space adds the
+    /// 3-bit TCI field to DCI 1_1 (TS 38.212 §7.3.1.2.2); the same flag on a
+    /// CORESET that only carries fallback DCIs does not.
+    #[test]
+    fn tci_field_follows_the_uss_coreset() {
+        use ferrite_fapi::config::{CoresetConfig, SearchSpaceConfig};
+        let with = |tci_on_uss: bool, tci_on_other: bool| {
+            let mut c = cfg();
+            for (id, tci) in [(1, tci_on_uss), (2, tci_on_other)] {
+                c.coresets.push(CoresetConfig {
+                    id,
+                    start_crb: 0,
+                    rb_mask: vec![true; 24],
+                    duration: 1,
+                    interleaved: None,
+                    dmrs_scrambling_id: None,
+                    ref_lowest_rb: false,
+                    tci_present_in_dci: tci,
+                });
+            }
+            for (id, coreset_id, kind) in [
+                (2, 1, SearchSpaceKind::UeSpecificNonFallback),
+                (3, 2, SearchSpaceKind::UeSpecificFallback),
+            ] {
+                c.search_spaces.push(SearchSpaceConfig {
+                    id,
+                    coreset_id,
+                    period_slots: 1,
+                    offset_slots: 0,
+                    duration_slots: 1,
+                    symbols: [false; 14],
+                    candidates: [0, 0, 1, 0, 0],
+                    kind,
+                });
+            }
+            DciResolver::new(&c, true)
+                .sizes
+                .f1_1
+                .expect("1_1 monitored")
+        };
+        let plain = with(false, false);
+        let tci = with(true, false);
+        assert_eq!((plain.tci, tci.tci), (0, 3));
+        assert_eq!(tci.total - tci.padding, plain.total - plain.padding + 3);
+        assert_eq!(with(false, true).tci, 0);
     }
 
     #[test]

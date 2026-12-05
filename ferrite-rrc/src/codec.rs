@@ -138,6 +138,7 @@ fn coreset_of(c: &cm::ControlResourceSet, bwp_start_crb: u16) -> Option<CoresetC
         interleaved,
         dmrs_scrambling_id: c.pdcch_dmrs_scrambling_id,
         ref_lowest_rb: false,
+        tci_present_in_dci: c.tci_present_in_dci,
     })
 }
 
@@ -253,6 +254,7 @@ pub fn cell_from_sib1(
         interleaved: Some((6, 2, mib.pci)),
         dmrs_scrambling_id: None,
         ref_lowest_rb: true,
+        tci_present_in_dci: false,
     }];
     let mut search_spaces = Vec::new();
     let mut ss0_index = mib.ss0_index;

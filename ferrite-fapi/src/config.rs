@@ -160,6 +160,9 @@ pub struct CoresetConfig {
     /// True for CORESET#0 / controlResourceSetZero: DMRS and RB indexing are
     /// referenced to the CORESET's lowest RB instead of CRB 0.
     pub ref_lowest_rb: bool,
+    /// `tci-PresentInDCI`: a DCI 1_1 sent on this CORESET carries the 3-bit
+    /// TCI field (TS 38.212 §7.3.1.2.2).
+    pub tci_present_in_dci: bool,
 }
 
 /// `SearchSpace` (TS 38.331) resolved.
@@ -726,6 +729,7 @@ impl PhyConfig {
                 interleaved: Some((6, 2, pci)),
                 dmrs_scrambling_id: None,
                 ref_lowest_rb: true,
+                tci_present_in_dci: false,
             }],
             search_spaces: Vec::new(),
             ss0_index,
