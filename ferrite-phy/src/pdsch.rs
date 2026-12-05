@@ -349,29 +349,23 @@ pub struct PdschLlrs {
     pub cfo_slope: f32,
 }
 
-/// `|Σ c|` of per-PRB DM-RS correlations `(prb, c)` after removing the
-/// linear phase across PRBs that a timing offset leaves (`e^{−j2πkτ/N}`):
-/// the slope is the angle of `Σ c[p+1]·conj(c[p])` over adjacent PRBs. A
-/// PDSCH from a transmission point the UE is not timed to (another TRP of
-/// the cell, a few samples later) then scores like an aligned one, while a
-/// DM-RS that does not match stays incoherent. Plain `|Σ c|` collapsed for a
-/// delay of one or two samples: 0.22 for a TRP 19 m farther, EVM 0.06, every
-/// PDSCH from it dropped.
-fn coherent_over_prbs(c: &[(usize, Complex32)]) -> f32 {
-    let step: Complex32 = c
-        .windows(2)
-        .filter(|w| w[1].0 == w[0].0 + 1)
-        .map(|w| w[1].1 * w[0].1.conj())
-        .sum();
-    let theta = if step.norm_sqr() > 0.0 {
-        step.arg()
-    } else {
-        0.0
-    };
-    c.iter()
-        .map(|&(p, v)| v * Complex32::from_polar(1.0, -theta * p as f32))
-        .sum::<Complex32>()
-        .norm()
+/// DM-RS coherence within each RB: `n` despread estimates of one RB (single
+/// REs, or OCC pairs) agree when the DM-RS matches and are random when it
+/// does not. `num = Σ_RB |Σ_i e_i|²`, `den = n·Σ_RB Σ_i |e_i|²` (summed over
+/// every RB, symbol, antenna and port, so the strong paths weigh most);
+/// `num / den` is 1 for a clean matching DM-RS and `1/n` for noise, mapped
+/// to 1 … 0 (about the fraction of DM-RS energy that is signal). Local to
+/// an RB, it does not care how the channel varies across the band: a
+/// timing offset (another TRP of the cell), delay spread or polarisation
+/// mixing. A coherent sum over the allocation did, and dropped decodable
+/// PDSCHs from the farther TRP (metric 0.22, then 0.05 with multipath
+/// cross-pol, at EVM 0.07).
+fn rb_coherence(num: f32, den: f32, n: usize) -> f32 {
+    if den <= 0.0 || n < 2 {
+        return 0.0;
+    }
+    let floor = 1.0 / n as f32;
+    ((num / den - floor) / (1.0 - floor)).clamp(0.0, 1.0)
 }
 
 /// Extract, equalize and soft-demap the PDSCH into LLRs.
@@ -400,8 +394,7 @@ pub fn extract_pdsch(
     // (residual CFO) means we must not average across symbols yet. The DM-RS
     // sequence is indexed by the physical PRB.
     let mut h = vec![Complex32::new(0.0, 0.0); dmrs_syms.len() * n_rb];
-    let mut per_sym_corr: Vec<Vec<(usize, Complex32)>> = vec![Vec::new(); dmrs_syms.len()];
-    let mut corr_pow = 0f32;
+    let (mut coh_num, mut coh_den) = (0f32, 0f32);
     for (si, &l) in dmrs_syms.iter().enumerate() {
         let full_ref =
             pdsch_dmrs_sequence(alloc.scrambling_id, alloc.n_scid, slot, l as u32, ref_len);
@@ -410,24 +403,14 @@ pub fn extract_pdsch(
             for j in 0..6 {
                 let rx = grids[l][sc_to_bin(12 * p + 2 * j)];
                 acc += rx * full_ref[seq_base + 6 * p + j].conj();
-                corr_pow += rx.norm_sqr();
+                coh_den += 6.0 * rx.norm_sqr();
             }
             h[si * n_rb + rb] = acc / 6.0;
-            per_sym_corr[si].push((p, acc));
+            coh_num += acc.norm_sqr();
         }
     }
-    // Coherence within each symbol (phase-aligned per symbol, delay slope
-    // removed).
-    let n_dmrs_re = dmrs_syms.len() * n_rb * 6;
-    let dmrs_metric = if corr_pow > 0.0 {
-        per_sym_corr
-            .iter()
-            .map(|c| coherent_over_prbs(c))
-            .sum::<f32>()
-            / (corr_pow.sqrt() * (n_dmrs_re as f32).sqrt())
-    } else {
-        0.0
-    };
+    // DM-RS coherence within each RB over its six REs ([`rb_coherence`]).
+    let dmrs_metric = rb_coherence(coh_num, coh_den, 6);
 
     let demapper = Demapper::new(alloc.qm);
     let is_data = |l: usize, rb: usize, k: usize| {
@@ -646,11 +629,9 @@ pub fn extract_pdsch_mimo(
     let mut h = vec![Complex32::new(0.0, 0.0); n_sym * n_ant * n_lay * n_rb];
     let mut noise_acc = 0f32;
     let mut noise_n = 0usize;
-    // DM-RS coherence over every antenna and port (see `dmrs_metric` below):
-    // the received DM-RS energy, and per (symbol, antenna, port) the
-    // channel estimate summed over the RBs.
-    let mut rx_pow = 0f32;
-    let mut coherent: Vec<Vec<(usize, Complex32)>> = vec![Vec::new(); n_sym * n_ant * n_lay];
+    // DM-RS coherence within each RB over its three OCC pairs, every
+    // antenna and port energy-weighted ([`rb_coherence`]).
+    let (mut coh_num, mut coh_den) = (0f32, 0f32);
     for (si, &l) in dmrs_syms.iter().enumerate() {
         let full_ref =
             pdsch_dmrs_sequence(alloc.scrambling_id, alloc.n_scid, slot, l as u32, ref_len);
@@ -660,8 +641,6 @@ pub fn extract_pdsch_mimo(
                 for (p, &port) in ports.iter().enumerate() {
                     let delta = usize::from(port / 2);
                     let occ = if port % 2 == 1 { -1.0f32 } else { 1.0 };
-                    // Count each CDM group's REs once per antenna.
-                    let first_of_group = ports[..p].iter().all(|q| q / 2 != port / 2);
                     let mut pairs = [Complex32::new(0.0, 0.0); 3];
                     for (n, pair) in pairs.iter_mut().enumerate() {
                         let y0 = grid[sc_to_bin(12 * p_rb + 4 * n + delta)];
@@ -669,9 +648,6 @@ pub fn extract_pdsch_mimo(
                         let r0 = full_ref[seq_base + 6 * p_rb + 2 * n];
                         let r1 = full_ref[seq_base + 6 * p_rb + 2 * n + 1];
                         *pair = (y0 * r0.conj() + occ * y1 * r1.conj()) / 2.0;
-                        if first_of_group {
-                            rx_pow += y0.norm_sqr() + y1.norm_sqr();
-                        }
                     }
                     let mean = (pairs[0] + pairs[1] + pairs[2]) / 3.0;
                     h[idx(si, a, p, rb)] = mean;
@@ -680,30 +656,16 @@ pub fn extract_pdsch_mimo(
                         noise_acc += 2.0 * (pr - mean).norm_sqr();
                         noise_n += 1;
                     }
-                    coherent[(si * n_ant + a) * n_lay + p].push((p_rb, mean * 6.0));
+                    coh_num += (3.0 * mean).norm_sqr();
+                    coh_den += 3.0 * pairs.iter().map(|x| x.norm_sqr()).sum::<f32>();
                 }
             }
         }
     }
-    // How much of the received DM-RS energy the estimated channels explain,
-    // coherently over the allocation: sqrt(Σ_{sym,ant,port} |Σ_rb 6ĥ|² /
-    // (6·n_rb) / Σ|y|²). 1 on a clean channel however the energy splits
-    // over the antennas and ports (a fade on one path does not lower it),
-    // about √(ports / (6·n_rb)) for a DM-RS that does not match. Antenna 0
-    // / port 0 alone dropped a decodable two-layer PDSCH whenever that one
-    // path faded. The sum over RBs first removes the phase slope a timing
-    // offset leaves ([`coherent_over_prbs`]).
-    let dmrs_metric = if rx_pow > 0.0 {
-        (coherent
-            .iter()
-            .map(|c| coherent_over_prbs(c).powi(2))
-            .sum::<f32>()
-            / (6 * n_rb) as f32
-            / rx_pow)
-            .sqrt()
-    } else {
-        0.0
-    };
+    // Coherence over every antenna and port, energy-weighted: a fade on
+    // one path does not lower it (antenna 0 / port 0 alone dropped a
+    // decodable two-layer PDSCH whenever that one path faded).
+    let dmrs_metric = rb_coherence(coh_num, coh_den, 3);
     // The spread of the three pair estimates of a port also contains the
     // frequency selectivity within the RB and the other port's leakage: a
     // floor keeps the regularisation sane on a clean channel.
@@ -1017,7 +979,7 @@ mod tests {
     /// at 0.3), on one antenna and on four, while a DM-RS of another slot
     /// stays far below the gate.
     #[test]
-    fn dmrs_metric_survives_a_timing_offset() {
+    fn dmrs_metric_survives_timing_offset_and_multipath() {
         let (cell_id, slot, n_rb, n_fft, tau) = (3u16, 7u32, 51usize, 768usize, 2.0f32);
         let alloc = PdschAlloc {
             rb_start: 0,
@@ -1068,6 +1030,44 @@ mod tests {
             mimo(slot + 1) < 0.2,
             "4 antennas, wrong DM-RS: {}",
             mimo(slot + 1)
+        );
+
+        // Two layers (ports 0/1, FD-OCC) through two paths of comparable
+        // power 12 samples apart, mixed per antenna and port: the channel
+        // of every port swings across the band (the cross-pol multipath
+        // case, where the coherent sum over the PRBs gave 0.05).
+        let two_layer = |dmrs_slot: u32| {
+            let mut grids = vec![vec![vec![Complex32::new(0.0, 0.0); 12 * n_rb]; 14]; 4];
+            for &l in &alloc.dmrs_symbols {
+                let d = pdsch_dmrs_sequence(cell_id, 0, dmrs_slot, l as u32, 6 * n_rb);
+                for p in 0..n_rb {
+                    for j in 0..6 {
+                        let k = 12 * p + 2 * j;
+                        let path =
+                            |t: f32| Complex32::from_polar(1.0, -TAU * k as f32 * t / n_fft as f32);
+                        for (a, g) in grids.iter_mut().enumerate() {
+                            let h = |q: usize| {
+                                Complex32::from_polar(0.3, 0.9 * (a + q) as f32) * path(tau)
+                                    + Complex32::from_polar(0.25, 2.1 * (a * q) as f32 + 0.4)
+                                        * path(tau + 12.0)
+                            };
+                            let occ = if j % 2 == 1 { -1.0 } else { 1.0 };
+                            g[l][k] = d[6 * p + j] * (h(0) + occ * h(1));
+                        }
+                    }
+                }
+            }
+            extract_pdsch_mimo(&grids, |sc| sc, &alloc, slot, None, &[0, 1]).dmrs_metric
+        };
+        assert!(
+            two_layer(slot) > 0.8,
+            "2 layers, multipath: {}",
+            two_layer(slot)
+        );
+        assert!(
+            two_layer(slot + 1) < 0.2,
+            "2 layers, wrong DM-RS: {}",
+            two_layer(slot + 1)
         );
     }
 
