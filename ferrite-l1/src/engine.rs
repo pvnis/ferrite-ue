@@ -986,15 +986,38 @@ impl<'a> Engine<'a> {
                 self.agc_step(&samples[0], Some(slot.index()));
                 let ssb_cfo = s.track.cfo_hz();
                 let sh = FreqShifter::new(-s.geom.ssb_df_hz - ssb_cfo, fs, sps as usize);
-                sh.shift_into(&samples[0], start as usize, &mut shifted);
                 let cp =
                     ofdm_ssb.cp_len(ssb_first_symbol % (14 << s.ssb_case.mu()), s.ssb_case.mu());
                 let expect = in_slot + cp;
-                let lo = expect.saturating_sub(96);
-                let hi = (expect + 96).min(shifted.len());
+                // Every receive antenna, the strongest PSS wins: one antenna
+                // alone can miss the SSB entirely (cross-polarised antennas in
+                // line of sight put a +45° SSB on the −45° element), and with
+                // N310 = 1 a single miss starts T310 — the twin's cross-pol
+                // run lost the link that way.
+                let mut best: Option<(ferrite_phy::sync::search::CellSearchResult, usize)> = None;
+                for (a, ant) in samples.iter().enumerate() {
+                    sh.shift_into(ant, start as usize, &mut shifted);
+                    let lo = expect.saturating_sub(96);
+                    let hi = (expect + 96).min(shifted.len());
+                    if let Some(r) = searcher.search_near(&shifted, (s.cell_id % 3) as u8, lo..hi) {
+                        if r.pss_metric > 0.3
+                            && r.cell_id == s.cell_id
+                            && best
+                                .as_ref()
+                                .is_none_or(|(b, _)| r.pss_metric > b.pss_metric)
+                        {
+                            best = Some((r, a));
+                        }
+                    }
+                }
+                if let Some((_, a)) = best {
+                    if a + 1 != samples.len() {
+                        sh.shift_into(&samples[a], start as usize, &mut shifted);
+                    }
+                }
                 let mut ssb_sinr: Option<f32> = None;
-                match searcher.search_near(&shifted, (s.cell_id % 3) as u8, lo..hi) {
-                    Some(r) if r.pss_metric > 0.3 && r.cell_id == s.cell_id => {
+                match best.map(|(r, _)| r) {
+                    Some(r) => {
                         // Integer PSS position; the SSS phase slope adds the
                         // fraction when the SSB is measurable.
                         let mut err = r.timing_index as f64 - expect as f64;

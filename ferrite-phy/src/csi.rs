@@ -345,6 +345,53 @@ pub fn csi_rs_port_channels(
         .collect()
 }
 
+/// Noise variance of the per-RB port channel estimates `h[rb][a][p]`,
+/// measured in the delay domain. One estimate per RB samples the channel
+/// every 12 subcarriers, so a windowed DFT over the RBs shows delays modulo
+/// `1/(12·Δf)` (2.8 µs at 30 kHz). The channel sits in its first part (0 to
+/// the delay spread, plus a small timing error that wraps to the end); the
+/// bins from 36 % to 79 % of that span (1.0–2.2 µs at 30 kHz) hold only
+/// noise. Differences between adjacent RBs counted a frequency-selective
+/// channel as noise: a −1.3 dB echo 7 samples late read as 8.5 dB SNR on a
+/// link at about 25 dB, and the UE reported rank 2 where rank 4 was there.
+/// `None` below 16 RBs.
+fn delay_domain_noise(h: &[Vec<Vec<Complex32>>], n_ant: usize, ports: usize) -> Option<f32> {
+    let n = h.len();
+    if n < 16 {
+        return None;
+    }
+    // Hann window: its side lobes keep the channel's leakage ~50 dB down by
+    // the noise bins.
+    let w: Vec<f32> = (0..n)
+        .map(|k| 0.5 - 0.5 * (std::f32::consts::TAU * (k as f32 + 0.5) / n as f32).cos())
+        .collect();
+    let w2: f32 = w.iter().map(|x| x * x).sum();
+    let bins = (n * 36).div_ceil(100)..(n * 79) / 100;
+    if bins.is_empty() {
+        return None;
+    }
+    let mut acc = 0.0f32;
+    let mut count = 0usize;
+    for a in 0..n_ant {
+        for p in 0..ports {
+            for d in bins.clone() {
+                let x: Complex32 = h
+                    .iter()
+                    .zip(&w)
+                    .enumerate()
+                    .map(|(k, (hk, wk))| {
+                        let ph = -std::f32::consts::TAU * ((d * k) % n) as f32 / n as f32;
+                        hk[a][p] * *wk * Complex32::from_polar(1.0, ph)
+                    })
+                    .sum();
+                acc += x.norm_sqr();
+                count += 1;
+            }
+        }
+    }
+    Some(acc / (count.max(1) as f32 * w2))
+}
+
 /// Measure a multi-port NZP-CSI-RS on every receive antenna — `grids[a]` is
 /// antenna `a`'s demodulated grid of the resource's symbol — and choose the
 /// rank and PMI of `codebook` that maximise the sum of the per-layer
@@ -355,9 +402,9 @@ pub fn csi_rs_port_channels(
 /// row 4 (CDM groups on `k0, k0+1` and `k0+2, k0+3`: ports 3000/3001 and
 /// 3002/3003); the sequence index is `m' = 2n + k'` in both (α = 2ρ, TS
 /// 38.211 §7.4.1.5.3). Per RB, antenna and CDM group the two port channels
-/// come from despreading `w_f = [+1, ±1]`; the noise variance is the RB-to-RB
-/// spread of every (antenna, port) estimate (capped at 40 dB SNR on a
-/// lossless channel). The per-layer SINRs are the post-MMSE values of the
+/// come from despreading `w_f = [+1, ±1]`; the noise variance comes from
+/// the delay domain of every (antenna, port) estimate
+/// (`delay_domain_noise`; capped at 30 dB SNR). The per-layer SINRs are the post-MMSE values of the
 /// precoded channel (the MRC gain at rank 1); the CQI maps the
 /// capacity-equivalent SINR of the chosen rank and PMI. `max_rank` caps the
 /// rank (`ri-Restriction`); so do the receive antennas (up to four) and the
@@ -388,16 +435,27 @@ pub fn measure_csi_rs_ports(
     let h = csi_rs_port_channels(&grids[..n_ant], sc_to_bin, res, slot, ports);
     let entries = || h.iter().flat_map(|hn| hn.iter().flatten());
     let sig = entries().map(|x| x.norm_sqr()).sum::<f32>() / (h.len() * n_ant * ports) as f32;
-    let (mut noise, mut n_noise) = (0.0f32, 0usize);
-    for w in h.windows(2) {
-        for a in 0..n_ant {
-            for p in 0..ports {
-                noise += (w[1][a][p] - w[0][a][p]).norm_sqr() / 2.0;
-                n_noise += 1;
+    let noise = delay_domain_noise(&h, n_ant, ports)
+        .unwrap_or_else(|| {
+            // Too few RBs to split the delay domain: adjacent-RB differences
+            // (biased up by frequency selectivity).
+            let (mut noise, mut n_noise) = (0.0f32, 0usize);
+            for w in h.windows(2) {
+                for a in 0..n_ant {
+                    for p in 0..ports {
+                        noise += (w[1][a][p] - w[0][a][p]).norm_sqr() / 2.0;
+                        n_noise += 1;
+                    }
+                }
             }
-        }
-    }
-    let noise = (noise / n_noise.max(1) as f32).max(sig * 1e-4).max(1e-12);
+            noise / n_noise.max(1) as f32
+        })
+        // At most 30 dB: what the PDSCH receiver turns into SINR is capped
+        // by its channel estimates (and the gNB's IQ compression) well below
+        // thermal noise on a strong link; at 40 dB the CQI promised MCSs
+        // that four layers then failed.
+        .max(sig * 1e-3)
+        .max(1e-12);
     let mut best: Option<(f32, u8, Pmi, f32)> = None;
     let mut rank_se = [0.0f32; 4];
     let top = max_rank
@@ -731,17 +789,18 @@ mod tests {
         let identity = [[c(1.0, 0.0), c(0.0, 0.0)], [c(0.0, 0.0), c(1.0, 0.0)]];
         let e = measure(identity, 2, 2);
         assert_eq!(e.ri, 2, "{e:?}");
-        assert!(e.sinr_db > 30.0 && e.cqi == 15, "{e:?}");
+        assert!(e.sinr_db > 29.9 && e.cqi == 15, "{e:?}");
         assert_eq!(measure(identity, 2, 1).ri, 1);
-        // Precoded channel diag(1, 0.01) (H = diag(1, 0.01)·W⁻¹ for the
-        // rank-2 i2 = 0 precoder W = [[1, 1], [1, −1]]/2): rank 2 still
-        // carries more than rank 1, but the reported SINR is the
-        // capacity-equivalent one of the codeword (≈ 24 dB), not the linear
-        // mean the strong layer dominates (≈ 40 dB).
-        let skewed = [[c(1.0, 0.0), c(1.0, 0.0)], [c(0.01, 0.0), c(-0.01, 0.0)]];
+        // Precoded channel diag(1, 0.1) (H = diag(1, 0.1)·W⁻¹ for the
+        // rank-2 i2 = 0 precoder W = [[1, 1], [1, −1]]/2), layers at about
+        // 30 and 10 dB under the 30 dB ceiling: rank 2 still carries more
+        // than rank 1, but the reported SINR is the capacity-equivalent one
+        // of the codeword (≈ 23 dB), not the linear mean the strong layer
+        // dominates (≈ 30 dB).
+        let skewed = [[c(1.0, 0.0), c(1.0, 0.0)], [c(0.1, 0.0), c(-0.1, 0.0)]];
         let e = measure(skewed, 2, 2);
         assert_eq!(e.ri, 2, "{e:?}");
-        assert!(e.sinr_db > 20.0 && e.sinr_db < 28.0, "{e:?}");
+        assert!(e.sinr_db > 20.0 && e.sinr_db < 26.0, "{e:?}");
         assert_eq!(measure(identity, 1, 2).ri, 1);
         // Ports in phase: i2 = 0 (φ = 1).
         let e = measure(
@@ -927,5 +986,71 @@ mod tests {
         deficient[3] = deficient[2];
         let e = measure(&deficient, 4);
         assert_eq!(e.ri, 3, "{e:?}");
+    }
+
+    /// A frequency-selective 4×4 channel at a known SNR: a direct path and a
+    /// −1.3 dB echo 7 samples later (FFT 768, the twin's far TRP), plus
+    /// white noise 25 dB below the channel on each estimate. The noise must
+    /// come out near 25 dB (adjacent-RB differences read about 8 dB) and the
+    /// rank stay high.
+    #[test]
+    fn frequency_selective_channel_keeps_its_snr() {
+        let res = CsiRsMeasurement {
+            row: CsiRsRow::Row4,
+            ..two_port_res()
+        };
+        let slot = 7;
+        let mut seed = 0x5EED_1234u64;
+        let mut uniform = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 11) as f64 / (1u64 << 53) as f64) as f32
+        };
+        let mut gauss = move || {
+            let (u1, u2) = (uniform().max(1e-9), uniform());
+            let r = (-2.0 * u1.ln()).sqrt();
+            let t = std::f32::consts::TAU * u2;
+            Complex32::new(r * t.cos(), r * t.sin()) * std::f32::consts::FRAC_1_SQRT_2
+        };
+        let direct: Vec<[Complex32; 4]> = (0..4).map(|_| [(); 4].map(|_| gauss())).collect();
+        let echo: Vec<[Complex32; 4]> = (0..4)
+            .map(|_| [(); 4].map(|_| gauss() * 10f32.powf(-1.3 / 20.0)))
+            .collect();
+        let chan = |a: usize, p: usize, sc: usize| {
+            let ph = -std::f32::consts::TAU * sc as f32 * 7.0 / 768.0;
+            direct[a][p] + echo[a][p] * Complex32::from_polar(1.0, ph)
+        };
+        // Mean |h|² per (antenna, port) is 1 + 10^-0.13; an estimate
+        // despreads two REs, halving the RE noise.
+        let sig = 1.0 + 10f32.powf(-0.13);
+        let est_noise = sig * 10f32.powf(-2.5);
+        let re_sigma = (2.0 * est_noise).sqrt();
+        let seq = csi_rs_sequence(
+            res.n_id,
+            slot,
+            res.symbol as u32,
+            2 * (res.start_rb + res.n_rb),
+        );
+        let mut g = vec![vec![Complex32::new(0.0, 0.0); 12 * 52]; 4];
+        for n in res.start_rb..res.start_rb + res.n_rb {
+            for (a, ga) in g.iter_mut().enumerate() {
+                for grp in 0..2 {
+                    let k = 12 * n + res.k0 + 2 * grp;
+                    let (p0, p1) = (chan(a, 2 * grp, k), chan(a, 2 * grp + 1, k));
+                    ga[k] = (p0 + p1) * seq[2 * n] + gauss() * re_sigma;
+                    ga[k + 1] = (p0 - p1) * seq[2 * n + 1] + gauss() * re_sigma;
+                }
+            }
+        }
+        let views: Vec<&[Complex32]> = g.iter().map(Vec::as_slice).collect();
+        let e = measure_csi_rs_ports(&views, |sc| sc, &res, slot, FOUR, 4);
+        // The channel power is measured, not the nominal `sig`: compare SNRs.
+        assert!(
+            (-e.noise_rel_db - 25.0).abs() < 3.0,
+            "SNR {:.1} dB, want ~25: {e:?}",
+            -e.noise_rel_db
+        );
+        assert!(e.ri >= 3, "{e:?}");
     }
 }

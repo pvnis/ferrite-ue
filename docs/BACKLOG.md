@@ -61,6 +61,21 @@ transport (see `ARCHITECTURE.md`, radio backend section).
          scored 0.22 and was dropped — every TP0 PDSCH, 65 % NACK at the
          gNB. The phase slope across PRBs is removed first now (both
          receivers; this predates the four-layer work).
+         2026-12-05, cross-pol twin scene (±45° 1x2 panels, five metal
+         walls; offline rank 4 / 3 per TRP): four layers end-to-end, RI 4,
+         MCS 23–24, 153–186 Mbit/s, DL BLER 3–8 % (single layer: 64).
+         Four UE fixes on the way (branch `dmrs-coherence-per-rb`):
+         the DM-RS gate measures coherence within each RB (a coherent sum
+         across the band collapsed under multipath, 0.05); SSB tracking
+         and RLM search every antenna (antenna 0 alone missed a cross-pol
+         SSB → RLF); CSI noise from the delay domain (adjacent-RB
+         differences read a −1.3 dB echo at 7 samples as 8.5 dB SNR),
+         capped at 30 dB; the MIMO equaliser interpolates the channel
+         across subcarriers and removes the FD-OCC leakage between a CDM
+         group's ports (EVM 0.30 → < 0.05 on that echo). Open: echoes
+         beyond ~1 rad per RB (needs per-pair estimates); the same
+         interpolation in the single-antenna receiver; per-TRP CSI in the
+         gNB (ocudu#26).
       4. [x] 2026-11-18 Lab cell T8 (4 TX ports through ferrite-chanem to
          the UE's two; `lab.sh T8`): S28 passes, the gNB decodes the 11-bit
          reports (RI 2, i1,1 = 4, i1,3 = 1, i2 = 1, CQI 15 on the unfaded
