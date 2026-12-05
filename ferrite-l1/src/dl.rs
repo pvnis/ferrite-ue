@@ -889,7 +889,7 @@ impl PdschWorker {
             cfo_residual_hz: cfo,
         });
         log::debug!(
-            "pdsch {:?} {} @{}: rb {}+{} (bwp {} ref {}) sym {}+{} dmrs {:?} cdm {} layers {} ports {:?} ant {} qm {} tbs {} data-re {} rm {} skipped {} of {} patterns dmrs-metric {:.2} evm {:.2} (extracted {:.2} ms after queueing)",
+            "pdsch {:?} {} @{}: rb {}+{} (bwp {} ref {}) sym {}+{} dmrs {:?} cdm {} layers {} ports {:?} ant {} qm {} tbs {} data-re {} rm {} skipped {} REs ({} patterns) dmrs-metric {:.2} evm {:.2} (extracted {:.2} ms after queueing)",
             g.rnti_kind, g.rnti.0, job.slot, alloc.rb_start, alloc.n_rb, bwp_start, dmrs_ref, alloc.sym_start, alloc.n_sym, alloc.dmrs_symbols, alloc.nof_cdm_groups_without_data, n_layers, g.dmrs_ports, grids_all.len(), alloc.qm, g.tbs_bits, px.llrs.len() / alloc.qm.max(1), rm_enabled, skipped.get(), patterns.len(), px.dmrs_metric, px.evm, job.queued.elapsed().as_secs_f64() * 1e3
         );
         if log::log_enabled!(log::Level::Trace) && px.evm > 0.2 {
@@ -1003,6 +1003,15 @@ impl PdschWorker {
             log::trace!("  sym {l} rb0 eq: {}", ys.join(" "));
         }
         if px.dmrs_metric < 0.3 {
+            log::debug!(
+                "pdsch tb {:?} @{}: harq {} rv {} not decoded: dmrs-metric {:.2} below 0.3 (evm {:.3})",
+                g.rnti_kind,
+                job.slot,
+                g.harq_id,
+                g.rv,
+                px.dmrs_metric,
+                px.evm
+            );
             return fail(sinr);
         }
         let mut llr = px.llrs;
@@ -1044,7 +1053,13 @@ impl PdschWorker {
             qm,
             tbs,
             dlsch::seg_params(tbs, r).c,
-            if crc { "ok" } else { "ko" },
+            match (crc, bits.iter().any(|&b| b != 0)) {
+                (true, true) => "ok",
+                // The all-zero word passes the CRC: a decoder with too few
+                // reliable bits converges on it (rejected below).
+                (true, false) => "ko (all-zero word)",
+                (false, _) => "ko",
+            },
             px.evm,
         );
         // The all-zero word is a valid LDPC codeword with a zero CRC: a decoder
