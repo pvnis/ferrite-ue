@@ -116,7 +116,8 @@ pub struct MacEntity {
     /// `pending_pusch`: no PUCCH goes out in it (an SR there replaced Msg3).
     msg3_slot: Option<SlotPoint>,
     /// Latest CSI measurement and the slot it was taken in.
-    latest_csi: Option<(CsiValues, SlotPoint)>,
+    /// The latest CSI measurements, oldest first, with the slot of their CSI-RS.
+    csi_history: std::collections::VecDeque<(CsiValues, SlotPoint)>,
     /// Rank and PMI from the latest multi-port CSI-RS measurement; a
     /// single-port (TRS) measurement updates the CQI but keeps these.
     csi_rank: Option<(u8, Pmi)>,
@@ -184,7 +185,7 @@ impl MacEntity {
             positive_srs: 0,
             pending_pusch: BTreeMap::new(),
             msg3_slot: None,
-            latest_csi: None,
+            csi_history: std::collections::VecDeque::new(),
             csi_rank: None,
             tci_codepoints: Vec::new(),
             crnti_ce_pending: false,
@@ -369,7 +370,7 @@ impl MacEntity {
         self.ul_harq.reset();
         self.ack_book = AckBook::default();
         self.pending_pusch.clear();
-        self.latest_csi = None;
+        self.csi_history.clear();
         self.csi_rank = None;
         self.tci_codepoints.clear();
         self.bsr.cancel();
@@ -624,12 +625,20 @@ impl MacEntity {
         // CSI report occasion? Not outside DRX Active Time (§5.7).
         // Every configured occasion carries a report (the gNB decodes one there
         // whatever we do; leaving it out of a PUSCH breaks that PUSCH's data):
-        // the latest measurement, which by the time the slot is built may be
-        // older than the CSI-RS just before it (the CSI reference resource is
-        // ≥ 4·2^μ slots before the report anyway, TS 38.214 §5.2.2.5), or
-        // CQI 0 ("out of range") before the first one.
+        // the latest measurement of a CSI-RS no later than the CSI reference
+        // resource, 4·2^μ slots before the report (TS 38.214 §5.2.2.5), or
+        // CQI 0 ("out of range") before the first one. A later CSI-RS may come
+        // from another transmission point of a multi-TRP cell, and the gNB
+        // takes the report for the one at the reference resource.
         let csi: Option<(Vec<u8>, u8)> = if self.cfg.csi_enabled && self.drx.is_active() {
-            let v = self.latest_csi.map_or(
+            let n_csi_ref = 4i64 << target.mu();
+            let measured = self
+                .csi_history
+                .iter()
+                .rev()
+                .find(|(_, slot)| target.diff(slot) >= n_csi_ref)
+                .copied();
+            let v = measured.map_or(
                 CsiValues {
                     cqi: 0,
                     ri: 1,
@@ -1236,6 +1245,10 @@ impl MacEntity {
 /// Fold a CSI indication into the report values: a multi-port measurement
 /// sets the rank / PMI (remembered in `rank`), a single-port one carries the
 /// CQI only and keeps the last multi-port rank / PMI (rank 1 if none yet).
+/// CSI measurements kept for the report occasions: enough to reach back to
+/// the reference resource with CSI-RS every slot.
+const CSI_HISTORY: usize = 16;
+
 fn merge_csi(rank: &mut Option<(u8, Pmi)>, c: &CsiIndication) -> CsiValues {
     if c.nof_ports >= 2 {
         *rank = Some((c.ri.max(1), c.pmi));
@@ -1318,7 +1331,10 @@ impl MacEntity {
             PhyToMac::RxData(d) => self.on_rx_data(d, phy, upper),
             PhyToMac::Csi(c) => {
                 let v = merge_csi(&mut self.csi_rank, &c);
-                self.latest_csi = Some((v, c.slot));
+                if self.csi_history.len() == CSI_HISTORY {
+                    self.csi_history.pop_front();
+                }
+                self.csi_history.push_back((v, c.slot));
             }
             PhyToMac::Rach(r) => {
                 let acts = self.ra.on_prach_sent(r.slot);
