@@ -404,7 +404,7 @@ fn delay_domain_noise(h: &[Vec<Vec<Complex32>>], n_ant: usize, ports: usize) -> 
 /// 38.211 §7.4.1.5.3). Per RB, antenna and CDM group the two port channels
 /// come from despreading `w_f = [+1, ±1]`; the noise variance comes from
 /// the delay domain of every (antenna, port) estimate
-/// ([`delay_domain_noise`]; capped at 40 dB SNR on a lossless channel). The per-layer SINRs are the post-MMSE values of the
+/// ([`delay_domain_noise`]; capped at 30 dB SNR). The per-layer SINRs are the post-MMSE values of the
 /// precoded channel (the MRC gain at rank 1); the CQI maps the
 /// capacity-equivalent SINR of the chosen rank and PMI. `max_rank` caps the
 /// rank (`ri-Restriction`); so do the receive antennas (up to four) and the
@@ -450,7 +450,11 @@ pub fn measure_csi_rs_ports(
             }
             noise / n_noise.max(1) as f32
         })
-        .max(sig * 1e-4)
+        // At most 30 dB: what the PDSCH receiver turns into SINR is capped
+        // by its channel estimates (and the gNB's IQ compression) well below
+        // thermal noise on a strong link; at 40 dB the CQI promised MCSs
+        // that four layers then failed.
+        .max(sig * 1e-3)
         .max(1e-12);
     let mut best: Option<(f32, u8, Pmi, f32)> = None;
     let mut rank_se = [0.0f32; 4];
@@ -785,17 +789,18 @@ mod tests {
         let identity = [[c(1.0, 0.0), c(0.0, 0.0)], [c(0.0, 0.0), c(1.0, 0.0)]];
         let e = measure(identity, 2, 2);
         assert_eq!(e.ri, 2, "{e:?}");
-        assert!(e.sinr_db > 30.0 && e.cqi == 15, "{e:?}");
+        assert!(e.sinr_db > 29.9 && e.cqi == 15, "{e:?}");
         assert_eq!(measure(identity, 2, 1).ri, 1);
-        // Precoded channel diag(1, 0.01) (H = diag(1, 0.01)·W⁻¹ for the
-        // rank-2 i2 = 0 precoder W = [[1, 1], [1, −1]]/2): rank 2 still
-        // carries more than rank 1, but the reported SINR is the
-        // capacity-equivalent one of the codeword (≈ 24 dB), not the linear
-        // mean the strong layer dominates (≈ 40 dB).
-        let skewed = [[c(1.0, 0.0), c(1.0, 0.0)], [c(0.01, 0.0), c(-0.01, 0.0)]];
+        // Precoded channel diag(1, 0.1) (H = diag(1, 0.1)·W⁻¹ for the
+        // rank-2 i2 = 0 precoder W = [[1, 1], [1, −1]]/2), layers at about
+        // 30 and 10 dB under the 30 dB ceiling: rank 2 still carries more
+        // than rank 1, but the reported SINR is the capacity-equivalent one
+        // of the codeword (≈ 23 dB), not the linear mean the strong layer
+        // dominates (≈ 30 dB).
+        let skewed = [[c(1.0, 0.0), c(1.0, 0.0)], [c(0.1, 0.0), c(-0.1, 0.0)]];
         let e = measure(skewed, 2, 2);
         assert_eq!(e.ri, 2, "{e:?}");
-        assert!(e.sinr_db > 20.0 && e.sinr_db < 28.0, "{e:?}");
+        assert!(e.sinr_db > 20.0 && e.sinr_db < 26.0, "{e:?}");
         assert_eq!(measure(identity, 1, 2).ri, 1);
         // Ports in phase: i2 = 0 (φ = 1).
         let e = measure(

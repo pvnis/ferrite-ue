@@ -651,11 +651,14 @@ pub fn extract_pdsch_mimo(
                     }
                     let mean = (pairs[0] + pairs[1] + pairs[2]) / 3.0;
                     h[idx(si, a, p, rb)] = mean;
-                    for pr in &pairs {
-                        // A pair estimate averages two REs: its variance is half the RE noise.
-                        noise_acc += 2.0 * (pr - mean).norm_sqr();
-                        noise_n += 1;
-                    }
+                    // Noise from the second difference of the three pair
+                    // estimates (4 subcarriers apart), which cancels a channel
+                    // that changes linearly across the RB: their spread around
+                    // the mean counted an echo's rotation as noise. Var(p0 −
+                    // 2p1 + p2) = 6·σ²_pair, and a pair averages two REs
+                    // (σ²_pair = σ²/2).
+                    noise_acc += (pairs[0] - 2.0 * pairs[1] + pairs[2]).norm_sqr() / 3.0;
+                    noise_n += 1;
                     coh_num += (3.0 * mean).norm_sqr();
                     coh_den += 3.0 * pairs.iter().map(|x| x.norm_sqr()).sum::<f32>();
                 }
@@ -701,8 +704,58 @@ pub fn extract_pdsch_mimo(
         }
     };
     let mut havg: Vec<Complex32> = Vec::new();
+    // The channel's change per subcarrier around each RB-mean estimate, from
+    // the neighbouring PRBs' means (central difference; one-sided at the
+    // edge of a contiguous run, none for an isolated PRB). A channel held
+    // flat over the RB lost ~0.7 rad at its edges to an echo 7 samples late
+    // (EVM 0.30 noise-free on four layers; 0.06–0.14 in the twin while its
+    // CSI showed 38 dB).
+    // Per RB (slope, curvature) per subcarrier: h(x) = h̄ + s·x + c·x², x in
+    // subcarriers from the RB-mean's centre; the curvature only with both
+    // neighbours.
+    let freq_slope = |havg: &[Complex32]| -> Vec<(Complex32, Complex32)> {
+        let zero = Complex32::new(0.0, 0.0);
+        let mut d = vec![(zero, zero); havg.len()];
+        for ap in 0..n_ant * n_lay {
+            let row = &havg[ap * n_rb..(ap + 1) * n_rb];
+            for rb in 0..n_rb {
+                let prev = rb > 0 && prb[rb - 1] + 1 == prb[rb];
+                let next = rb + 1 < n_rb && prb[rb] + 1 == prb[rb + 1];
+                d[ap * n_rb + rb] = match (prev, next) {
+                    (true, true) => (
+                        (row[rb + 1] - row[rb - 1]) / 24.0,
+                        (row[rb + 1] - 2.0 * row[rb] + row[rb - 1]) / 288.0,
+                    ),
+                    (false, true) => ((row[rb + 1] - row[rb]) / 12.0, zero),
+                    (true, false) => ((row[rb] - row[rb - 1]) / 12.0, zero),
+                    (false, false) => (zero, zero),
+                };
+            }
+        }
+        d
+    };
     let equalize = |slope: f32, out: &mut Vec<f32>, havg: &mut Vec<Complex32>| -> f32 {
         havg_for(slope, havg);
+        let mut hslope = freq_slope(havg);
+        // Undo the FD-OCC leakage between the two ports of a CDM group: the
+        // despread pair of port p carries (h_q(k) − h_q(k+2))/2 = −s_q of its
+        // partner q (same group, other OCC), which a channel that turns
+        // across the band makes large (the twin's far TRP: −1.3 dB at 7
+        // samples). Add the partner's slope back, then refit the slopes.
+        let partner: Vec<Option<usize>> = (0..n_lay)
+            .map(|p| ports.iter().position(|&q| q == ports[p] ^ 1))
+            .collect();
+        if partner.iter().any(Option::is_some) {
+            for a in 0..n_ant {
+                for (p, q) in partner.iter().enumerate() {
+                    let Some(q) = *q else { continue };
+                    for rb in 0..n_rb {
+                        havg[(a * n_lay + p) * n_rb + rb] += hslope[(a * n_lay + q) * n_rb + rb].0;
+                    }
+                }
+            }
+            hslope = freq_slope(havg);
+        }
         out.clear();
         let (mut err, mut n) = (0f32, 0usize);
         for (l, _) in grids[0]
@@ -713,56 +766,65 @@ pub fn extract_pdsch_mimo(
         {
             let rot = Complex32::from_polar(1.0, slope * l as f32);
             for rb in 0..n_rb {
-                // H (n_ant × n_lay) of this RB and symbol.
-                let hh = |a: usize, p: usize| havg[(a * n_lay + p) * n_rb + rb] * rot;
-                // G = Hᴴ H + σ² I and its inverse (n_lay ≤ 4).
-                let mut g = crate::mimo::zeros();
-                for p in 0..n_lay {
-                    for q in 0..n_lay {
-                        let mut s = Complex32::new(0.0, 0.0);
-                        for a in 0..n_ant {
-                            s += hh(a, p).conj() * hh(a, q);
-                        }
-                        g[p][q] = s;
-                    }
-                    g[p][p] += noise;
-                }
-                let Some(ginv) = crate::mimo::inverse(&g, n_lay) else {
-                    continue;
-                };
-                // Per-layer gain: 1 / [G⁻¹]ₚₚ (= |h|² for one layer, one antenna).
-                let gains: Vec<f32> = (0..n_lay)
-                    .map(|p| (1.0 / ginv[p][p].re.max(1e-12)) - noise)
-                    .map(|v| v.max(1e-9))
-                    .collect();
                 for k in 0..12 {
                     if !is_data(l, rb, k) {
                         continue;
                     }
-                    let bin = sc_to_bin(12 * prb[rb] + k);
-                    // z = Hᴴ y, x̂ = G⁻¹ z, unbiased by the diagonal of G⁻¹ Hᴴ H.
-                    let mut z = [Complex32::new(0.0, 0.0); crate::mimo::MAX_DIM];
+                    // H (n_ant × n_lay) at subcarrier k of this RB and symbol: the
+                    // RB mean (centred on the DM-RS REs, subcarrier 5 + Δ) plus
+                    // the frequency slope.
+                    let hh = |a: usize, p: usize| {
+                        let i = (a * n_lay + p) * n_rb + rb;
+                        let off = k as f32 - 5.0 - f32::from(ports[p] / 2);
+                        let (s, c) = hslope[i];
+                        (havg[i] + s * off + c * off * off) * rot
+                    };
+                    // G = Hᴴ H + σ² I and its inverse (n_lay ≤ 4).
+                    let mut g = crate::mimo::zeros();
                     for p in 0..n_lay {
-                        for a in 0..n_ant {
-                            z[p] += hh(a, p).conj() * grids[a][l][bin];
-                        }
-                    }
-                    for p in 0..n_lay {
-                        let mut x = Complex32::new(0.0, 0.0);
-                        let mut bias = Complex32::new(0.0, 0.0);
                         for q in 0..n_lay {
-                            x += ginv[p][q] * z[q];
-                            bias += ginv[p][q]
-                                * (g[q][p]
-                                    - if q == p {
-                                        Complex32::new(noise, 0.0)
-                                    } else {
-                                        Complex32::new(0.0, 0.0)
-                                    });
+                            let mut s = Complex32::new(0.0, 0.0);
+                            for a in 0..n_ant {
+                                s += hh(a, p).conj() * hh(a, q);
+                            }
+                            g[p][q] = s;
                         }
-                        let x = if bias.norm_sqr() > 1e-12 { x / bias } else { x };
-                        err += demapper.demap(x, gains[p], out);
-                        n += 1;
+                        g[p][p] += noise;
+                    }
+                    let Some(ginv) = crate::mimo::inverse(&g, n_lay) else {
+                        continue;
+                    };
+                    // Per-layer gain: 1 / [G⁻¹]ₚₚ (= |h|² for one layer, one antenna).
+                    let gains: Vec<f32> = (0..n_lay)
+                        .map(|p| (1.0 / ginv[p][p].re.max(1e-12)) - noise)
+                        .map(|v| v.max(1e-9))
+                        .collect();
+                    {
+                        let bin = sc_to_bin(12 * prb[rb] + k);
+                        // z = Hᴴ y, x̂ = G⁻¹ z, unbiased by the diagonal of G⁻¹ Hᴴ H.
+                        let mut z = [Complex32::new(0.0, 0.0); crate::mimo::MAX_DIM];
+                        for p in 0..n_lay {
+                            for a in 0..n_ant {
+                                z[p] += hh(a, p).conj() * grids[a][l][bin];
+                            }
+                        }
+                        for p in 0..n_lay {
+                            let mut x = Complex32::new(0.0, 0.0);
+                            let mut bias = Complex32::new(0.0, 0.0);
+                            for q in 0..n_lay {
+                                x += ginv[p][q] * z[q];
+                                bias += ginv[p][q]
+                                    * (g[q][p]
+                                        - if q == p {
+                                            Complex32::new(noise, 0.0)
+                                        } else {
+                                            Complex32::new(0.0, 0.0)
+                                        });
+                            }
+                            let x = if bias.norm_sqr() > 1e-12 { x / bias } else { x };
+                            err += demapper.demap(x, gains[p], out);
+                            n += 1;
+                        }
                     }
                 }
             }
@@ -1078,7 +1140,7 @@ mod tests {
     /// layer order per RE.
     #[test]
     fn mimo_extraction_recovers_four_layers() {
-        let (cell_id, slot, n_rb) = (5u16, 6u32, 6usize);
+        let (cell_id, slot, n_rb) = (5u16, 6u32, 24usize);
         let alloc = PdschAlloc {
             rb_start: 1,
             n_rb,
@@ -1119,15 +1181,24 @@ mod tests {
                     .collect()
             })
             .collect();
-        for n_lay in [3usize, 4] {
-            let mut grids = vec![vec![vec![Complex32::new(0.0, 0.0); 12 * 12]; 14]; 4];
+        // An echo 7 samples (FFT 768) after the direct path at −1.3 dB, mixed
+        // differently: the channel turns ~0.7 rad per RB (the twin's far TRP).
+        let echo: Vec<Vec<Complex32>> = (0..4)
+            .map(|a| {
+                (0..4)
+                    .map(|q| Complex32::from_polar(0.86, 0.7 * (3 * a + q) as f32 + 0.2))
+                    .collect()
+            })
+            .collect();
+        for (n_lay, echo_gain) in [(3usize, 0.0f32), (4, 0.0), (4, 1.0)] {
+            let mut grids = vec![vec![vec![Complex32::new(0.0, 0.0); 12 * 32]; 14]; 4];
             let mut tx = Vec::new();
             for l in alloc.sym_start..alloc.sym_start + alloc.n_sym {
                 let rot = Complex32::from_polar(1.0, 0.2 * l as f32);
                 let dmrs = alloc
                     .dmrs_symbols
                     .contains(&l)
-                    .then(|| pdsch_dmrs_sequence(cell_id, 0, slot, l as u32, 6 * 12));
+                    .then(|| pdsch_dmrs_sequence(cell_id, 0, slot, l as u32, 6 * 32));
                 for &p in &prbs {
                     for k in 0..12 {
                         let x: Vec<Complex32> = if let Some(d) = &dmrs {
@@ -1154,7 +1225,13 @@ mod tests {
                             continue;
                         };
                         for (a, g) in grids.iter_mut().enumerate() {
-                            let y: Complex32 = (0..n_lay).map(|q| h[a][q] * x[q]).sum();
+                            let ramp = Complex32::from_polar(
+                                echo_gain,
+                                -TAU * (12 * p + k) as f32 * 7.0 / 768.0,
+                            );
+                            let y: Complex32 = (0..n_lay)
+                                .map(|q| (h[a][q] + echo[a][q] * ramp) * x[q])
+                                .sum();
                             g[l][12 * p + k] = y * rot;
                         }
                     }
@@ -1171,7 +1248,11 @@ mod tests {
                 .filter(|(&l, &b)| (l < 0.0) as u8 != b)
                 .count();
             assert_eq!(errors, 0, "{n_lay} layers: evm {}", out.evm);
-            assert!(out.evm < 0.05, "{n_lay} layers: evm {}", out.evm);
+            assert!(
+                out.evm < 0.05,
+                "{n_lay} layers, echo {echo_gain}: evm {}",
+                out.evm
+            );
             assert!(out.dmrs_metric > 0.9, "{n_lay} layers: {}", out.dmrs_metric);
             assert!(
                 (out.cfo_slope - 0.2).abs() < 0.02,
