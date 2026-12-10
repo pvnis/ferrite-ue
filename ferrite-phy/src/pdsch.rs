@@ -368,7 +368,97 @@ fn rb_coherence(num: f32, den: f32, n: usize) -> f32 {
     ((num / den - floor) / (1.0 - floor)).clamp(0.0, 1.0)
 }
 
-/// Extract, equalize and soft-demap the PDSCH into LLRs.
+/// Local least-squares fits of the despread DM-RS REs of one antenna and
+/// port, two subcarriers apart: for each RE `j` of a run of `len`, the
+/// window start and the weights `w` with `ĥ_p(j) = Σ w_k·u_{start+k}`.
+///
+/// With `occ`, the CDM group's other port is scheduled too and RE `i` holds
+/// `u_i = h_p(i) + (−1)^i·h_q(i)` (the FD-OCC): both ports' channels are fit,
+/// which separates them. Each channel is a quadratic in frequency over a
+/// window of seven REs (twelve subcarriers) around `j`, shifted inside the
+/// run at its ends; a run of one RB (six REs) fits straight lines.
+fn fit_weights(len: usize, occ: bool) -> Vec<(usize, Vec<f32>)> {
+    let (win, order) = if len >= 7 {
+        (7usize, 3usize)
+    } else {
+        (len, 2usize.min(len / 2))
+    };
+    (0..len)
+        .map(|j| {
+            let start = j.saturating_sub(win / 2).min(len - win);
+            // Columns: d^n and (−1)^i·d^n for n < order, d = i − j.
+            let cols = if occ { 2 * order } else { order };
+            let row = |i: usize| -> Vec<f64> {
+                let d = i as f64 - j as f64;
+                let sgn = if i.is_multiple_of(2) { 1.0 } else { -1.0 };
+                (0..cols)
+                    .map(|c| d.powi((c % order) as i32) * if c < order { 1.0 } else { sgn })
+                    .collect()
+            };
+            let rows: Vec<Vec<f64>> = (start..start + win).map(row).collect();
+            // Normal equations AᵀA x = Aᵀu; the weights of x₀ (h_p at d = 0)
+            // are the first row of (AᵀA)⁻¹Aᵀ.
+            let mut m = vec![vec![0f64; 2 * cols]; cols];
+            for (r, mr) in m.iter_mut().enumerate() {
+                for c in 0..cols {
+                    mr[c] = rows.iter().map(|x| x[r] * x[c]).sum();
+                }
+                mr[cols + r] = 1.0;
+            }
+            // Gauss–Jordan with partial pivoting on [AᵀA | I].
+            for c in 0..cols {
+                let piv = (c..cols)
+                    .max_by(|&a, &b| m[a][c].abs().total_cmp(&m[b][c].abs()))
+                    .unwrap_or(c);
+                m.swap(c, piv);
+                let d = m[c][c];
+                if d.abs() < 1e-12 {
+                    continue;
+                }
+                for x in m[c].iter_mut() {
+                    *x /= d;
+                }
+                let pr = m[c].clone();
+                for (r, mr) in m.iter_mut().enumerate() {
+                    if r != c {
+                        let f = mr[c];
+                        for (x, y) in mr.iter_mut().zip(&pr) {
+                            *x -= f * y;
+                        }
+                    }
+                }
+            }
+            let inv0: Vec<f64> = m[0][cols..].to_vec();
+            let w = rows
+                .iter()
+                .map(|x| x.iter().zip(&inv0).map(|(a, b)| a * b).sum::<f64>() as f32)
+                .collect();
+            (start, w)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: force the per-sample (`Some(true)`) or per-RB model.
+    static FORCE_CHANNEL_MODEL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn force_channel_model() -> Option<bool> {
+    #[cfg(test)]
+    {
+        FORCE_CHANNEL_MODEL.with(|f| f.get())
+    }
+    #[cfg(not(test))]
+    {
+        None
+    }
+}
+
+/// Extract, equalize and soft-demap a single-antenna PDSCH on DM-RS port 0
+/// (port 1000) into LLRs: [`extract_pdsch_mimo`] with one antenna and one
+/// layer, whose 1×1 MMSE with the bias removed is the zero-forcing
+/// equaliser, with the same frequency interpolation within each RB.
 ///
 /// `grids[l]` is the demodulated grid of slot symbol `l`; `sc_to_bin` maps a
 /// BWP-relative subcarrier index (`12·prb + k`) to an FFT bin; `slot` is the
@@ -384,151 +474,7 @@ pub fn extract_pdsch(
     slot: u32,
     rm_skip: Option<&dyn Fn(usize, usize, usize) -> bool>,
 ) -> PdschLlrs {
-    let n_rb = alloc.n_rb;
-    let prb = alloc.prbs();
-    let dmrs_syms = &alloc.dmrs_symbols;
-    let seq_base = alloc.dmrs_seq_base();
-    let ref_len = seq_base + 6 * (prb.iter().copied().max().map_or(0, |p| p + 1));
-
-    // Per-(DM-RS symbol, RB) channel estimate. A per-symbol phase rotation
-    // (residual CFO) means we must not average across symbols yet. The DM-RS
-    // sequence is indexed by the physical PRB.
-    let mut h = vec![Complex32::new(0.0, 0.0); dmrs_syms.len() * n_rb];
-    let (mut coh_num, mut coh_den) = (0f32, 0f32);
-    for (si, &l) in dmrs_syms.iter().enumerate() {
-        let full_ref =
-            pdsch_dmrs_sequence(alloc.scrambling_id, alloc.n_scid, slot, l as u32, ref_len);
-        for (rb, &p) in prb.iter().enumerate() {
-            let mut acc = Complex32::new(0.0, 0.0);
-            for j in 0..6 {
-                let rx = grids[l][sc_to_bin(12 * p + 2 * j)];
-                acc += rx * full_ref[seq_base + 6 * p + j].conj();
-                coh_den += 6.0 * rx.norm_sqr();
-            }
-            h[si * n_rb + rb] = acc / 6.0;
-            coh_num += acc.norm_sqr();
-        }
-    }
-    // DM-RS coherence within each RB over its six REs ([`rb_coherence`]).
-    let dmrs_metric = rb_coherence(coh_num, coh_den, 6);
-
-    let demapper = Demapper::new(alloc.qm);
-    let is_data = |l: usize, rb: usize, k: usize| {
-        alloc.is_data_re(l, k) && !rm_skip.is_some_and(|f| f(l, prb[rb], k))
-    };
-
-    // Average the de-rotated per-symbol estimates (per RB, keeping frequency
-    // selectivity) for a candidate CFO slope.
-    let h_avg_for = |slope: f32, h_avg: &mut Vec<Complex32>| {
-        h_avg.clear();
-        h_avg.resize(n_rb, Complex32::new(0.0, 0.0));
-        for (si, &ls) in dmrs_syms.iter().enumerate() {
-            let derot = Complex32::from_polar(1.0, -slope * ls as f32);
-            for rb in 0..n_rb {
-                h_avg[rb] += h[si * n_rb + rb] * derot;
-            }
-        }
-        // TS 38.214 Table 4.1-1: PDSCH EPRE relative to the DM-RS EPRE is
-        // 0 dB with one CDM group without data, −3 dB with two (DM-RS boosted
-        // by √2), −4.77 dB with three. Scale the estimate to the data level.
-        let boost = match alloc.nof_cdm_groups_without_data {
-            0 | 1 => 1.0,
-            2 => std::f32::consts::FRAC_1_SQRT_2,
-            _ => 1.0 / 3f32.sqrt(),
-        };
-        for hr in h_avg.iter_mut() {
-            *hr *= boost / dmrs_syms.len().max(1) as f32;
-        }
-    };
-    // Equalize every data RE with the slope model `h_avg · e^{j·slope·l}` and
-    // demap into `out` (cleared); returns the RMS EVM.
-    let mut h_avg: Vec<Complex32> = Vec::with_capacity(n_rb);
-    let equalize = |slope: f32, out: &mut Vec<f32>, h_avg: &mut Vec<Complex32>| -> f32 {
-        h_avg_for(slope, h_avg);
-        out.clear();
-        let (mut err, mut n) = (0f32, 0usize);
-        for (l, grid) in grids
-            .iter()
-            .enumerate()
-            .take(alloc.sym_start + alloc.n_sym)
-            .skip(alloc.sym_start)
-        {
-            let rot = Complex32::from_polar(1.0, slope * l as f32);
-            for rb in 0..n_rb {
-                let chan = h_avg[rb] * rot;
-                let w = chan.norm_sqr().max(1e-12);
-                for k in 0..12 {
-                    if !is_data(l, rb, k) {
-                        continue;
-                    }
-                    let y = grid[sc_to_bin(12 * prb[rb] + k)] * chan.conj() / w;
-                    err += demapper.demap(y, w, out);
-                    n += 1;
-                }
-            }
-        }
-        (err / n.max(1) as f32).sqrt()
-    };
-
-    // A residual CFO shows up as a per-symbol phase ramp shared by all
-    // subcarriers. Estimate its slope from the DM-RS symbols' average phase.
-    let sym_phase: Vec<f32> = (0..dmrs_syms.len())
-        .map(|si| {
-            h[si * n_rb..(si + 1) * n_rb]
-                .iter()
-                .copied()
-                .sum::<Complex32>()
-                .arg()
-        })
-        .collect();
-    let mut data: Vec<f32> = Vec::new();
-    let slope = if dmrs_syms.len() >= 3 {
-        // Resolve the 2π ambiguity of the first pair by collinearity with the
-        // third DM-RS symbol.
-        let (l0, l1, l2) = (
-            dmrs_syms[0] as f32,
-            dmrs_syms[1] as f32,
-            dmrs_syms[2] as f32,
-        );
-        let mut best = (0f32, f32::MAX);
-        for k in -3..=3 {
-            let s = (sym_phase[1] - sym_phase[0] + k as f32 * TAU) / (l1 - l0);
-            let pred = sym_phase[0] + s * (l2 - l0);
-            let err = ((pred - sym_phase[2] + PI).rem_euclid(TAU) - PI).abs();
-            if err < best.1 {
-                best = (s, err);
-            }
-        }
-        best.0
-    } else if dmrs_syms.len() == 2 {
-        // Two DM-RS symbols pin the slope only modulo `2π/gap`: a wideband
-        // residual CFO can exceed ±π over the gap and wrap, so pick the alias
-        // whose de-rotation minimises the data EVM (the true slope gives a
-        // clean constellation, the aliases a rotated one).
-        let gap = dmrs_syms[1] as f32 - dmrs_syms[0] as f32;
-        let base = (sym_phase[1] - sym_phase[0]) / gap;
-        let mut best = (base, f32::MAX);
-        for k in -3..=3 {
-            let s = base + k as f32 * TAU / gap;
-            let e = equalize(s, &mut data, &mut h_avg);
-            if e < best.1 {
-                best = (s, e);
-            }
-        }
-        best.0
-    } else {
-        0.0
-    };
-    let evm = equalize(slope, &mut data, &mut h_avg);
-
-    let n_data_re = data.len() / alloc.qm;
-    PdschLlrs {
-        llrs: data,
-        dmrs_metric,
-        evm,
-        n_data_re,
-        cfo_slope: slope,
-    }
+    extract_pdsch_mimo(&[grids], sc_to_bin, alloc, slot, rm_skip, &[0])
 }
 
 /// Mean delay of the channel relative to the FFT window, measured on the
@@ -597,8 +543,8 @@ pub fn dmrs_delay(
 /// RE is equalised with a regularised zero-forcing (MMSE) combiner; the
 /// LLRs come out in codeword order (layer 0, 1, … of each RE, TS 38.211
 /// §7.3.1.3).
-pub fn extract_pdsch_mimo(
-    grids: &[Vec<Vec<Complex32>>],
+pub fn extract_pdsch_mimo<G: AsRef<[Vec<Complex32>]>>(
+    grids: &[G],
     sc_to_bin: impl Fn(usize) -> usize,
     alloc: &PdschAlloc,
     slot: u32,
@@ -627,8 +573,9 @@ pub fn extract_pdsch_mimo(
     // h[((si · n_ant + a) · n_lay + p) · n_rb + rb]: per DM-RS symbol, antenna, layer, RB.
     let idx = |si: usize, a: usize, p: usize, rb: usize| ((si * n_ant + a) * n_lay + p) * n_rb + rb;
     let mut h = vec![Complex32::new(0.0, 0.0); n_sym * n_ant * n_lay * n_rb];
-    let mut noise_acc = 0f32;
-    let mut noise_n = 0usize;
+    // The six despread DM-RS REs of each (symbol, antenna, layer, RB), the
+    // port's OCC removed: e[idx(…)·6 + j] at subcarrier 2j + Δ of the RB.
+    let mut e = vec![Complex32::new(0.0, 0.0); 6 * h.len()];
     // DM-RS coherence within each RB over its three OCC pairs, every
     // antenna and port energy-weighted ([`rb_coherence`]).
     let (mut coh_num, mut coh_den) = (0f32, 0f32);
@@ -636,7 +583,7 @@ pub fn extract_pdsch_mimo(
         let full_ref =
             pdsch_dmrs_sequence(alloc.scrambling_id, alloc.n_scid, slot, l as u32, ref_len);
         for a in 0..n_ant {
-            let grid = &grids[a][l];
+            let grid = &grids[a].as_ref()[l];
             for (rb, &p_rb) in prb.iter().enumerate() {
                 for (p, &port) in ports.iter().enumerate() {
                     let delta = usize::from(port / 2);
@@ -648,17 +595,12 @@ pub fn extract_pdsch_mimo(
                         let r0 = full_ref[seq_base + 6 * p_rb + 2 * n];
                         let r1 = full_ref[seq_base + 6 * p_rb + 2 * n + 1];
                         *pair = (y0 * r0.conj() + occ * y1 * r1.conj()) / 2.0;
+                        let base = 6 * idx(si, a, p, rb) + 2 * n;
+                        e[base] = y0 * r0.conj();
+                        e[base + 1] = occ * y1 * r1.conj();
                     }
                     let mean = (pairs[0] + pairs[1] + pairs[2]) / 3.0;
                     h[idx(si, a, p, rb)] = mean;
-                    // Noise from the second difference of the three pair
-                    // estimates (4 subcarriers apart), which cancels a channel
-                    // that changes linearly across the RB: their spread around
-                    // the mean counted an echo's rotation as noise. Var(p0 −
-                    // 2p1 + p2) = 6·σ²_pair, and a pair averages two REs
-                    // (σ²_pair = σ²/2).
-                    noise_acc += (pairs[0] - 2.0 * pairs[1] + pairs[2]).norm_sqr() / 3.0;
-                    noise_n += 1;
                     coh_num += (3.0 * mean).norm_sqr();
                     coh_den += 3.0 * pairs.iter().map(|x| x.norm_sqr()).sum::<f32>();
                 }
@@ -669,10 +611,6 @@ pub fn extract_pdsch_mimo(
     // one path does not lower it (antenna 0 / port 0 alone dropped a
     // decodable two-layer PDSCH whenever that one path faded).
     let dmrs_metric = rb_coherence(coh_num, coh_den, 3);
-    // The spread of the three pair estimates of a port also contains the
-    // frequency selectivity within the RB and the other port's leakage: a
-    // floor keeps the regularisation sane on a clean channel.
-    let noise = (noise_acc / noise_n.max(1) as f32).max(1e-6);
 
     let boost = match alloc.nof_cdm_groups_without_data {
         0 | 1 => 1.0f32,
@@ -734,17 +672,178 @@ pub fn extract_pdsch_mimo(
         }
         d
     };
-    let equalize = |slope: f32, out: &mut Vec<f32>, havg: &mut Vec<Complex32>| -> f32 {
-        havg_for(slope, havg);
+    // The other port of each layer's CDM group, when it is also scheduled
+    // (its FD-OCC leaks into this port's pair estimates).
+    let partner: Vec<Option<usize>> = (0..n_lay)
+        .map(|p| ports.iter().position(|&q| q == ports[p] ^ 1))
+        .collect();
+    // Contiguous runs of PRBs: [start, end) indices into `prb`.
+    let runs: Vec<(usize, usize)> = {
+        let mut r = Vec::new();
+        let mut start = 0;
+        for rb in 1..=n_rb {
+            if rb == n_rb || prb[rb] != prb[rb - 1] + 1 {
+                r.push((start, rb));
+                start = rb;
+            }
+        }
+        r
+    };
+    // Noise variance per RE from the DM-RS: per symbol, antenna and port,
+    // each despread RE minus its local least-squares fit (a quadratic per
+    // port of the CDM group over seven REs, [`fit_weights`]), normalised by
+    // the residual's exact variance for white noise. A channel that turns
+    // across the band does not count as noise (second differences of pair
+    // estimates read a 1 rad/RB echo as noise, and the over-regularised MMSE
+    // left the layers mixed: EVM 0.04 instead of 0.004 on four layers).
+    let noise = {
+        let (mut acc, mut dof) = (0f64, 0f64);
+        for &(s0, s1) in &runs {
+            let (lo, hi) = (6 * s0, 6 * s1);
+            for occ in [false, true] {
+                let w = fit_weights(hi - lo, occ);
+                // Residual r_i = u_i − Σ_k H_ik u_k with H_ik = w_ik(1 + s_i s_k)
+                // (both ports' fits) or w_ik; Var r_i = σ²(1 − 2H_ii + Σ_k H_ik²).
+                let hrow = |jj: usize| -> (usize, Vec<f32>) {
+                    let (start, wj) = &w[jj];
+                    let r = wj
+                        .iter()
+                        .enumerate()
+                        .map(|(k, &x)| {
+                            let same = (start + k) % 2 == jj % 2;
+                            if occ {
+                                x * if same { 2.0 } else { 0.0 }
+                            } else {
+                                x
+                            }
+                        })
+                        .collect();
+                    (*start, r)
+                };
+                for p in (0..n_lay).filter(|&p| partner[p].is_some() == occ) {
+                    for si in 0..n_sym {
+                        for a in 0..n_ant {
+                            let u: Vec<Complex32> = (s0..s1)
+                                .flat_map(|rb| {
+                                    e[6 * idx(si, a, p, rb)..6 * idx(si, a, p, rb) + 6]
+                                        .iter()
+                                        .copied()
+                                })
+                                .collect();
+                            for jj in 0..hi - lo {
+                                let (start, hr) = hrow(jj);
+                                let fit: Complex32 =
+                                    hr.iter().zip(&u[start..]).map(|(c, x)| x * *c).sum();
+                                let hii = hr.get(jj - start).copied().unwrap_or(0.0);
+                                let f = 1.0 - 2.0 * hii + hr.iter().map(|c| c * c).sum::<f32>();
+                                if f > 0.05 {
+                                    acc += f64::from((u[jj] - fit).norm_sqr());
+                                    dof += f64::from(f);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if dof > 0.0 {
+            ((acc / dof) as f32).max(1e-6)
+        } else {
+            1e-6
+        }
+    };
+    // Two channel models. Per RB (RB mean, slope and curvature from the
+    // neighbouring RBs) averages six REs but cannot follow a channel that
+    // turns fast within an RB: an echo turning it ~1 rad per RB broke it
+    // (EVM 0.08, 4 layers 0.25). Per DM-RS sample, a local quadratic fit
+    // over seven REs of the port's CDM group (separating the group's two
+    // ports, [`fit_weights`]) interpolated per subcarrier, follows such a
+    // channel but averages less noise. Both are computed; the per-sample
+    // model is used when the two differ by more than the per-sample
+    // estimate's own noise explains.
+    // hfull[(a · n_lay + p) · 12 · n_rb + 12 · rb + k]: the channel at every
+    // subcarrier of the allocation, from the DM-RS samples.
+    let per_sample = |slope: f32, hfull: &mut Vec<Complex32>| -> f32 {
+        let zero = Complex32::new(0.0, 0.0);
+        let derot: Vec<Complex32> = dmrs_syms
+            .iter()
+            .map(|&ls| Complex32::from_polar(boost / n_sym as f32, -slope * ls as f32))
+            .collect();
+        // The despread DM-RS REs (six per RB, two subcarriers apart) averaged
+        // over the DM-RS symbols. With the group's other port q scheduled too,
+        // RE j holds h_p(j) + (−1)^j·h_q(j) (the FD-OCC): a least-squares fit
+        // of a quadratic in each port over seven neighbouring REs separates
+        // them ([`fit_weights`]).
+        let mut samp: Vec<Vec<Complex32>> = (0..n_ant * n_lay)
+            .map(|ap| {
+                let (a, p) = (ap / n_lay, ap % n_lay);
+                let mut v = vec![zero; n_rb * 6];
+                for (si, d) in derot.iter().enumerate() {
+                    for rb in 0..n_rb {
+                        let ev = &e[6 * idx(si, a, p, rb)..6 * idx(si, a, p, rb) + 6];
+                        for (x, y) in v[rb * 6..rb * 6 + 6].iter_mut().zip(ev) {
+                            *x += *d * y;
+                        }
+                    }
+                }
+                v
+            })
+            .collect();
+        // Σ w² of the fits, averaged: the estimate's variance per unit noise
+        // per DM-RS symbol.
+        let (mut w2, mut nw) = (0f32, 0usize);
+        {
+            for (ap, v) in samp.iter_mut().enumerate() {
+                let occ = partner[ap % n_lay].is_some();
+                let raw = v.clone();
+                for &(s0, s1) in &runs {
+                    let (lo, hi) = (6 * s0, 6 * s1);
+                    let w = fit_weights(hi - lo, occ);
+                    for jj in 0..hi - lo {
+                        let (start, wj) = &w[jj];
+                        v[lo + jj] = wj.iter().zip(&raw[lo + start..]).map(|(c, u)| u * *c).sum();
+                        w2 += wj.iter().map(|c| c * c).sum::<f32>();
+                        nw += 1;
+                    }
+                }
+            }
+        }
+        // Linear interpolation (extrapolation at a run's ends) per subcarrier.
+        hfull.clear();
+        hfull.resize(n_ant * n_lay * 12 * n_rb, zero);
+        for ap in 0..n_ant * n_lay {
+            let (mp, step) = (6usize, 2.0f32);
+            let first = f32::from(ports[ap % n_lay] / 2);
+            let v = &samp[ap];
+            for &(s0, s1) in &runs {
+                let (lo, hi) = (mp * s0, mp * s1);
+                for rb in s0..s1 {
+                    for k in 0..12 {
+                        // Position in samples from the run's first sample.
+                        let x = ((12 * (rb - s0) + k) as f32 - first) / step;
+                        let val = if hi - lo < 2 {
+                            v[lo]
+                        } else {
+                            let i = (x.floor().max(0.0) as usize).min(hi - lo - 2);
+                            let t = x - i as f32;
+                            v[lo + i] + (v[lo + i + 1] - v[lo + i]) * t
+                        };
+                        hfull[ap * 12 * n_rb + 12 * rb + k] = val;
+                    }
+                }
+            }
+        }
+        boost * boost * w2 / (nw.max(1) * n_sym) as f32
+    };
+    // The per-RB model, written per subcarrier: the RB mean (centred on the
+    // DM-RS REs, subcarrier 5 + Δ) plus the frequency slope and curvature.
+    let per_rb = |havg: &mut Vec<Complex32>, hfull: &mut Vec<Complex32>| {
         let mut hslope = freq_slope(havg);
         // Undo the FD-OCC leakage between the two ports of a CDM group: the
         // despread pair of port p carries (h_q(k) − h_q(k+2))/2 = −s_q of its
         // partner q (same group, other OCC), which a channel that turns
         // across the band makes large (the twin's far TRP: −1.3 dB at 7
         // samples). Add the partner's slope back, then refit the slopes.
-        let partner: Vec<Option<usize>> = (0..n_lay)
-            .map(|p| ports.iter().position(|&q| q == ports[p] ^ 1))
-            .collect();
         if partner.iter().any(Option::is_some) {
             for a in 0..n_ant {
                 for (p, q) in partner.iter().enumerate() {
@@ -756,9 +855,46 @@ pub fn extract_pdsch_mimo(
             }
             hslope = freq_slope(havg);
         }
+        hfull.clear();
+        hfull.resize(n_ant * n_lay * 12 * n_rb, Complex32::new(0.0, 0.0));
+        for ap in 0..n_ant * n_lay {
+            let centre = 5.0 + f32::from(ports[ap % n_lay] / 2);
+            for rb in 0..n_rb {
+                let i = ap * n_rb + rb;
+                let (sl, c) = hslope[i];
+                for k in 0..12 {
+                    let off = k as f32 - centre;
+                    hfull[ap * 12 * n_rb + 12 * rb + k] = havg[i] + sl * off + c * off * off;
+                }
+            }
+        }
+    };
+    let mut hfull: Vec<Complex32> = Vec::new();
+    let equalize = |slope: f32,
+                    out: &mut Vec<f32>,
+                    havg: &mut Vec<Complex32>,
+                    hfull: &mut Vec<Complex32>|
+     -> f32 {
+        havg_for(slope, havg);
+        let mut hrb = Vec::new();
+        per_rb(havg, &mut hrb);
+        let var = per_sample(slope, hfull);
+        // Mean squared difference of the two models against the per-sample
+        // estimate's noise (per-RB adds a sixth of it).
+        let mism = hrb
+            .iter()
+            .zip(hfull.iter())
+            .map(|(a, b)| (a - b).norm_sqr())
+            .sum::<f32>()
+            / hrb.len().max(1) as f32;
+        let use_samples = force_channel_model().unwrap_or(mism > 3.0 * noise * var);
+        if !use_samples {
+            std::mem::swap(hfull, &mut hrb);
+        }
         out.clear();
         let (mut err, mut n) = (0f32, 0usize);
         for (l, _) in grids[0]
+            .as_ref()
             .iter()
             .enumerate()
             .take(alloc.sym_start + alloc.n_sym)
@@ -770,15 +906,9 @@ pub fn extract_pdsch_mimo(
                     if !is_data(l, rb, k) {
                         continue;
                     }
-                    // H (n_ant × n_lay) at subcarrier k of this RB and symbol: the
-                    // RB mean (centred on the DM-RS REs, subcarrier 5 + Δ) plus
-                    // the frequency slope.
-                    let hh = |a: usize, p: usize| {
-                        let i = (a * n_lay + p) * n_rb + rb;
-                        let off = k as f32 - 5.0 - f32::from(ports[p] / 2);
-                        let (s, c) = hslope[i];
-                        (havg[i] + s * off + c * off * off) * rot
-                    };
+                    // H (n_ant × n_lay) at subcarrier k of this RB and symbol.
+                    let hh =
+                        |a: usize, p: usize| hfull[(a * n_lay + p) * 12 * n_rb + 12 * rb + k] * rot;
                     // G = Hᴴ H + σ² I and its inverse (n_lay ≤ 4).
                     let mut g = crate::mimo::zeros();
                     for p in 0..n_lay {
@@ -792,6 +922,9 @@ pub fn extract_pdsch_mimo(
                         g[p][p] += noise;
                     }
                     let Some(ginv) = crate::mimo::inverse(&g, n_lay) else {
+                        // Erase this RE's bits (zero LLRs): skipping it would
+                        // shift every later bit of the codeword.
+                        out.resize(out.len() + n_lay * alloc.qm, 0.0);
                         continue;
                     };
                     // Per-layer gain: 1 / [G⁻¹]ₚₚ (= |h|² for one layer, one antenna).
@@ -805,7 +938,7 @@ pub fn extract_pdsch_mimo(
                         let mut z = [Complex32::new(0.0, 0.0); crate::mimo::MAX_DIM];
                         for p in 0..n_lay {
                             for a in 0..n_ant {
-                                z[p] += hh(a, p).conj() * grids[a][l][bin];
+                                z[p] += hh(a, p).conj() * grids[a].as_ref()[l][bin];
                             }
                         }
                         for p in 0..n_lay {
@@ -870,7 +1003,7 @@ pub fn extract_pdsch_mimo(
         let mut best = (base, f32::MAX);
         for k in -3..=3 {
             let s = base + k as f32 * TAU / gap;
-            let e = equalize(s, &mut data, &mut havg);
+            let e = equalize(s, &mut data, &mut havg, &mut hfull);
             if e < best.1 {
                 best = (s, e);
             }
@@ -879,7 +1012,7 @@ pub fn extract_pdsch_mimo(
     } else {
         0.0
     };
-    let evm = equalize(slope, &mut data, &mut havg);
+    let evm = equalize(slope, &mut data, &mut havg, &mut hfull);
     let n_data_re = data.len() / (alloc.qm * n_lay).max(1);
     PdschLlrs {
         llrs: data,
@@ -1266,6 +1399,181 @@ mod tests {
     /// DM-RS (OCC over RE pairs) separates the layers and the MMSE combiner
     /// recovers both bit streams; a single layer over two antennas (MRC) and
     /// the 1x1 case go through the same path.
+    /// A noise-free two-path channel (direct path plus an echo `tau` samples
+    /// later at FFT size 768, −1.3 dB) on `n_ant` antennas and the layers of
+    /// `ports`; returns (EVM, bit errors, bits).
+    fn echo_run(
+        n_ant: usize,
+        ports: &[u8],
+        tau: f32,
+        cdm_wo_data: usize,
+        snr_db: f32,
+    ) -> (f32, usize, usize) {
+        let (cell_id, slot, n_rb) = (3u16, 4u32, 20usize);
+        let alloc = PdschAlloc {
+            rb_start: 1,
+            n_rb,
+            bwp_start_crb: 0,
+            dmrs_ref_crb: 0,
+            sym_start: 2,
+            n_sym: 12,
+            dmrs_symbols: vec![2, 7, 11],
+            nof_cdm_groups_without_data: cdm_wo_data,
+            qm: 4,
+            vrb_to_prb: VrbToPrb::NonInterleaved,
+            n_scid: 0,
+            scrambling_id: cell_id,
+        };
+        let prbs = alloc.prbs();
+        let dm = Demapper::new(4);
+        let n_lay = ports.len();
+        let beta = if cdm_wo_data >= 2 {
+            std::f32::consts::SQRT_2
+        } else {
+            1.0
+        };
+        let mut seed = 0x5151u64;
+        let mut bit = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 33) & 1) as u8
+        };
+        // H[a][q](k): direct path plus the echo, per antenna and layer.
+        let chan = |a: usize, q: usize, k: usize| {
+            // Direct path: dominant diagonal, complex cross terms (full rank).
+            let d = if a == q {
+                Complex32::from_polar(1.0, 0.4 * q as f32)
+            } else {
+                Complex32::from_polar(0.3, 1.3 * (a + 2 * q) as f32)
+            };
+            let e = Complex32::from_polar(0.86, 0.7 * (a + 2 * q) as f32 + 0.2);
+            d + e * Complex32::from_polar(1.0, -TAU * k as f32 * tau / 768.0)
+        };
+        let mut grids = vec![vec![vec![Complex32::new(0.0, 0.0); 12 * 24]; 14]; n_ant];
+        let mut tx = Vec::new();
+        for l in alloc.sym_start..alloc.sym_start + alloc.n_sym {
+            let dmrs = alloc
+                .dmrs_symbols
+                .contains(&l)
+                .then(|| pdsch_dmrs_sequence(cell_id, 0, slot, l as u32, 6 * 24));
+            for &p in &prbs {
+                for kk in 0..12 {
+                    let k = 12 * p + kk;
+                    let x: Vec<Complex32> = if alloc.is_data_re(l, kk) {
+                        (0..n_lay)
+                            .map(|_| {
+                                let b: Vec<u8> = (0..4).map(|_| bit()).collect();
+                                tx.extend_from_slice(&b);
+                                let label = |axis: usize| {
+                                    (usize::from(b[axis]) << 1) | usize::from(b[2 + axis])
+                                };
+                                Complex32::new(dm.levels[label(0)], dm.levels[label(1)]) / dm.scale
+                            })
+                            .collect()
+                    } else if let Some(d) = &dmrs {
+                        // DM-RS on CDM group kk mod 2, OCC on the second RE of a pair.
+                        let (n, kp) = (kk / 4, (kk / 2) % 2);
+                        let r = d[6 * p + 2 * n + kp] * beta;
+                        ports
+                            .iter()
+                            .map(|&q| {
+                                if usize::from(q / 2) != kk % 2 {
+                                    Complex32::new(0.0, 0.0)
+                                } else if q % 2 == 1 && kp == 1 {
+                                    -r
+                                } else {
+                                    r
+                                }
+                            })
+                            .collect()
+                    } else {
+                        continue;
+                    };
+                    for (a, g) in grids.iter_mut().enumerate() {
+                        g[l][k] = (0..n_lay).map(|q| chan(a, q, k) * x[q]).sum();
+                    }
+                }
+            }
+        }
+        // AWGN per RE at `snr_db` below the mean received power of one layer.
+        let sigma = (10f32.powf(-snr_db / 10.0) / 2.0).sqrt();
+        let mut ns = 0x9e37u64;
+        let mut gauss = move || {
+            ns ^= ns << 13;
+            ns ^= ns >> 7;
+            ns ^= ns << 17;
+            let u1 = ((ns >> 11) as f32 / (1u64 << 53) as f32).max(1e-9);
+            ns ^= ns << 13;
+            ns ^= ns >> 7;
+            ns ^= ns << 17;
+            let u2 = (ns >> 11) as f32 / (1u64 << 53) as f32;
+            (-2.0 * u1.ln()).sqrt() * (TAU * u2).cos()
+        };
+        if snr_db < 99.0 {
+            for g in grids.iter_mut() {
+                for row in g.iter_mut() {
+                    for x in row.iter_mut() {
+                        *x += Complex32::new(gauss(), gauss()) * sigma;
+                    }
+                }
+            }
+        }
+        let out = extract_pdsch_mimo(&grids, |sc| sc, &alloc, slot, None, ports);
+        let errors = out
+            .llrs
+            .iter()
+            .zip(&tx)
+            .filter(|(&l, &b)| (l < 0.0) as u8 != b)
+            .count();
+        assert_eq!(out.llrs.len(), tx.len());
+        (out.evm, errors, tx.len())
+    }
+
+    /// Channel estimation on an echo (−1.3 dB) that turns the channel 1–1.4
+    /// rad per RB, one to four layers, with and without noise: the
+    /// per-sample model decodes noise-free echoes the per-RB model breaks
+    /// on (both CDM-group ports separated), and the automatic choice is
+    /// never worse than the better model by more than about 10 % of bit
+    /// errors, on noisy slow channels as well.
+    #[test]
+    fn channel_model_follows_fast_echoes() {
+        let run = |f: Option<bool>, n_ant: usize, ports: &[u8], tau: f32, cdm: usize, snr: f32| {
+            FORCE_CHANNEL_MODEL.with(|c| c.set(f));
+            let r = echo_run(n_ant, ports, tau, cdm, snr);
+            FORCE_CHANNEL_MODEL.with(|c| c.set(None));
+            r
+        };
+        for (n_ant, ports, cdm, clean_tau) in [
+            (1usize, vec![0u8], 1usize, 14.0f32),
+            (1, vec![1], 1, 14.0),
+            (1, vec![2], 2, 14.0),
+            (2, vec![0, 1], 1, 10.0),
+            (4, vec![0, 1, 2, 3], 2, 10.0),
+        ] {
+            // Noise-free: no bit errors at `clean_tau` (0.98 rad/RB at 10, 1.37 at 14).
+            let (evm, e, _) = run(None, n_ant, &ports, clean_tau, cdm, 100.0);
+            assert_eq!(e, 0, "{n_ant} ant {ports:?} tau {clean_tau}: evm {evm}");
+            // Where the per-RB model already fails (0.98 rad/RB).
+            let (_, e_rb, _) = run(Some(false), n_ant, &ports, 10.0, cdm, 100.0);
+            assert!(
+                e_rb > 0,
+                "{n_ant} ant {ports:?}: the per-RB model no longer fails"
+            );
+            // Noisy slow channels: the automatic choice is about the better one.
+            for (tau, snr) in [(0.0f32, 10.0f32), (3.0, 20.0), (7.0, 20.0)] {
+                let (_, e_auto, _) = run(None, n_ant, &ports, tau, cdm, snr);
+                let (_, e_rb, _) = run(Some(false), n_ant, &ports, tau, cdm, snr);
+                let (_, e_s, _) = run(Some(true), n_ant, &ports, tau, cdm, snr);
+                let best = e_rb.min(e_s);
+                assert!(
+                    e_auto * 100 <= best * 110 + 5,
+                    "{n_ant} ant {ports:?} tau {tau} snr {snr}: auto {e_auto}, per-RB {e_rb}, per-sample {e_s}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn mimo_extraction_recovers_two_layers() {
         let cell_id = 1u16;
