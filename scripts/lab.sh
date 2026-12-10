@@ -228,10 +228,24 @@ fi
 # S28: two-layer PDSCH (only when the gNB config has two DL antennas): the
 # UE reports RI 2, the gNB schedules two-layer PDSCHs and the UE decodes them
 # (DL transport block failures stay below 10 %).
-if grep -qE "nof_antennas_dl: [24]" "$ROOT/test/$CFG.yml" 2>/dev/null; then
+# Four UE ports (T9) take the higher ranks instead: see S32.
+if grep -qE "nof_antennas_dl: [24]" "$ROOT/test/$CFG.yml" 2>/dev/null && [ "${UE_RX_PORTS:-2}" -lt 4 ]; then
   L2=$(grep -c "nof_layers=2" "$OUT/gnb.log" 2>/dev/null); L2=${L2:-0}
   OK=$(grep -o "dl_tb_ok: [0-9]*" "$UE" | tail -1 | awk '{print $2}'); KO=$(grep -o "dl_tb_ko: [0-9]*" "$UE" | tail -1 | awk '{print $2}')
   if [ "${L2:-0}" -gt 0 ] && [ "${OK:-0}" -gt 0 ] && [ $((KO * 10)) -le "$OK" ]; then pass "S28 two-layer PDSCH ($L2 scheduled, DL TB ok/ko $OK/$KO)"; else fail "S28 two-layer PDSCH (layers-2 $L2, DL TB ok/ko ${OK:-0}/${KO:-0})"; fi
+fi
+# S32: multi-layer PDSCH without lost HARQ processes (only when the gNB
+# config has two or four DL antennas): per layer count the PDSCHs the gNB
+# scheduled, and no HARQ process discarded at the retransmission limit while
+# the UE runs. The UE's own TB counters cannot show a grant it never decoded:
+# a 2026-12-03 4x4 run counted 385/0 while every multi-layer DCI was dropped.
+if grep -qE "nof_antennas_dl: [24]" "$ROOT/test/$CFG.yml" 2>/dev/null; then
+  LAYERS=$(grep -oE "^\s*- PDSCH rnti=.*num_layers=[0-9]" "$OUT/gnb.log" 2>/dev/null | grep -oE "num_layers=[0-9]" | sort | uniq -c | awk '{sub("num_layers=", "", $2); printf "%s%s×%s", sep, $1, $2; sep=" "}')
+  MULTI=$(grep -cE "^\s*- PDSCH rnti=.*num_layers=[2-4]" "$OUT/gnb.log" 2>/dev/null); MULTI=${MULTI:-0}
+  # The UE's last state change ("★" line, UTC) bounds its lifetime.
+  END=$(grep "★" "$UE" | tail -1 | grep -oE "[0-9]{4}-[0-9-]+T[0-9:.]+" | head -1)
+  LOST=$(grep "Discarding DL HARQ.*Maximum number" "$OUT/gnb.log" 2>/dev/null | awk -v e="$END" '$1 < e' | wc -l)
+  if [ "$MULTI" -gt 0 ] && [ "$LOST" -eq 0 ]; then pass "S32 multi-layer PDSCH, no HARQ process lost (layers: ${LAYERS})"; else fail "S32 multi-layer PDSCH (layers: ${LAYERS:-none}; $LOST HARQ processes lost while the UE ran)"; fi
 fi
 # S29: CFO tracking and uplink frequency pre-compensation (only when the UE
 # ran with an emulated LO error, `UE_ARGS="--emulate-lo-ppm 1"`): the UE's
