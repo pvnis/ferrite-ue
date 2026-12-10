@@ -557,6 +557,9 @@ struct SoftBuffer {
     tbs: usize,
     /// NDI of the transmission the buffer belongs to: a toggle means a new TB.
     ndi: u8,
+    /// Code rate of the initial transmission (base graph and segmentation);
+    /// a retransmission with MCS 29–31 carries none.
+    r: f64,
     acc: Vec<f32>,
     n_rx: u32,
 }
@@ -1021,23 +1024,22 @@ impl PdschWorker {
         );
         // TBS: a retransmission keeps the initial TB's size (MAC passes it in the grant).
         let tbs = g.tbs_bits as usize;
-        let Some(r1024) = g.mcs.r_x1024.or_else(|| {
-            self.buffers
-                .get(&(HarqSpace::of(g.rnti_kind), g.harq_id))
-                .map(|_| 0)
-        }) else {
+        let key = (HarqSpace::of(g.rnti_kind), g.harq_id);
+        // The base graph and segmentation follow the initial transmission's
+        // rate (TS 38.212 §7.2.2): a retransmission of a buffered TB keeps it,
+        // whatever its own MCS (29–31 carry no rate at all).
+        let buffered = self
+            .buffers
+            .get(&key)
+            .filter(|b| b.tbs == tbs && b.ndi == g.ndi)
+            .map(|b| b.r);
+        let Some(r) = buffered.or(g.mcs.r_x1024.map(|r| f64::from(r) / 1024.0)) else {
             return fail(sinr);
-        };
-        let r = if r1024 == 0 {
-            0.5
-        } else {
-            r1024 as f64 / 1024.0
         };
         if tbs == 0 {
             return fail(sinr);
         }
         let qm = g.mcs.qm as usize;
-        let key = (HarqSpace::of(g.rnti_kind), g.harq_id);
         // Standalone decode first (fast path); then soft-combine for retransmissions.
         let rm = self.cfg.rm_params(g.rnti_kind, g.n_layers);
         let (bits, _conv, crc) =
@@ -1078,6 +1080,7 @@ impl PdschWorker {
         let e = self.buffers.entry(key).or_insert_with(|| SoftBuffer {
             tbs,
             ndi: g.ndi,
+            r,
             acc: vec![0.0; cb.len()],
             n_rx: 0,
         });
@@ -1087,6 +1090,7 @@ impl PdschWorker {
             *e = SoftBuffer {
                 tbs,
                 ndi: g.ndi,
+                r,
                 acc: vec![0.0; cb.len()],
                 n_rx: 0,
             };
@@ -1096,7 +1100,8 @@ impl PdschWorker {
         }
         e.n_rx += 1;
         if e.n_rx >= 2 {
-            let (cbits, _c, ccrc) = dlsch::dlsch_decode_cb(&e.acc, tbs, r, self.max_iter);
+            // Every code block combined over the transmissions so far.
+            let (cbits, _c, ccrc) = dlsch::dlsch_decode_cb_rm(&e.acc, tbs, r, self.max_iter, rm);
             if ccrc && cbits.iter().any(|&b| b != 0) {
                 self.buffers.remove(&key);
                 return RxDataIndication {

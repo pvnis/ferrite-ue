@@ -525,82 +525,119 @@ pub fn check_cb_crc(cb: &[u8]) -> bool {
     CRC24B.check(cb)
 }
 
-/// De-rate-match ONE HARQ (re)transmission's `E` soft bits into the length-`Ncb`
-/// circular buffer at this RV's offset, WITHOUT the filler override. Filler bits are
-/// not transmitted so they stay 0 here; the caller sums these buffers across the RVs
-/// of one transport block (HARQ soft-combining / incremental redundancy) and decodes
-/// the sum with [`dlsch_decode_cb`]. Returns an empty vec if the block isn't single-CB.
+/// De-rate-match ONE HARQ (re)transmission's `E` soft bits into the circular
+/// buffers of every code block, WITHOUT the filler override. Filler bits are not
+/// transmitted so they stay 0 here; the caller sums these buffers across the RVs
+/// of one transport block (HARQ soft combining / incremental redundancy) and
+/// decodes the sum with [`dlsch_decode_cb`]. Full circular buffer, one layer.
 pub fn dlsch_cb_llr(f: &[f32], tbs: usize, r: f64, qm: usize, rv: u8) -> Vec<f32> {
     dlsch_cb_llr_rm(f, tbs, r, qm, rv, RmParams::default())
 }
 
-/// [`dlsch_cb_llr`] for a block rate matched with `rm`: the buffer has the
-/// limited `N_cb` (shorter than `N` under LBRM; [`dlsch_decode_cb`] pads it).
-pub fn dlsch_cb_llr_rm(f: &[f32], tbs: usize, r: f64, qm: usize, rv: u8, rm: RmParams) -> Vec<f32> {
-    let p = seg_params(tbs, r);
-    if p.c != 1 {
-        return Vec::new();
-    }
-    let b_len = tbs + tb_crc(tbs).width();
-    let Some(g) = LdpcGraph::new(p.bg, p.zc as u16) else {
-        return Vec::new();
-    };
-    let ncb = rm.ncb(g.n() - 2 * p.zc, 1);
-    let mut filler = vec![false; ncb];
-    let fstart = b_len.saturating_sub(2 * p.zc);
-    for f in filler.iter_mut().take(p.k - 2 * p.zc).skip(fstart) {
-        *f = true;
-    }
-    let k0 = k0_of(rv, p.bg, ncb, p.zc);
-    // Scatter E soft bits into the buffer, skipping (untransmitted) filler positions;
-    // do NOT pin filler to 1e6 (that happens once, at decode, after summing).
-    let e = deinterleave(f, qm);
-    let mut cb = vec![0f32; ncb];
-    let (mut j, mut k) = (0usize, 0usize);
-    while k < e.len() {
-        let pos = (k0 + j) % ncb;
-        if !filler[pos] {
-            cb[pos] += e[k];
-            k += 1;
-        }
-        j += 1;
-    }
-    cb
+/// The geometry the soft buffer shares with its decoder: segmentation, the
+/// LDPC graph, `N_cb` and the filler mask of a code block.
+struct CbBuffer {
+    p: SegParams,
+    g: LdpcGraph,
+    ncb: usize,
+    filler: Vec<bool>,
 }
 
-/// Decode an accumulated circular buffer (the sum of one or more RVs' [`dlsch_cb_llr`]
-/// outputs for one TB) into `(tb_bits, converged, crc_ok)`. Pins the filler bits to
-/// known-0, prepends the 2·Zc punctured systematic bits, and LDPC-decodes. Combining
-/// several RVs before this call is what lets a TB that no single (re)transmission could
-/// decode succeed once enough redundancy has accumulated.
-pub fn dlsch_decode_cb(cb: &[f32], tbs: usize, r: f64, max_iter: usize) -> (Vec<u8>, bool, bool) {
-    let p = seg_params(tbs, r);
-    if p.c > 1 {
-        // Multi-CB soft-combining isn't accumulated here (dlsch_cb_llr returns empty
-        // for c>1); guard so a stray call can't index past the single-CB info length.
-        return (vec![0u8; tbs], false, false);
+impl CbBuffer {
+    fn new(tbs: usize, r: f64, rm: RmParams) -> Option<Self> {
+        let p = seg_params(tbs, r);
+        let g = LdpcGraph::new(p.bg, p.zc as u16)?;
+        let ncb = rm.ncb(g.n() - 2 * p.zc, p.c);
+        // Filler bits: codeword positions [K', K) → buffer [K' − 2Zc, K − 2Zc);
+        // K' = info + CB-CRC (the TB itself and its CRC for one code block).
+        let k_prime = p.k_info + p.l;
+        let mut filler = vec![false; ncb];
+        for f in filler
+            .iter_mut()
+            .take(p.k - 2 * p.zc)
+            .skip(k_prime.saturating_sub(2 * p.zc))
+        {
+            *f = true;
+        }
+        Some(Self { p, g, ncb, filler })
     }
-    let b_len = tbs + tb_crc(tbs).width();
-    // seg_params only picks lifting sizes of the 38.212 table.
-    let Some(g) = LdpcGraph::new(p.bg, p.zc as u16) else {
-        return (vec![0u8; tbs], false, false);
+}
+
+/// [`dlsch_cb_llr`] for a block rate matched with `rm`: `C·N_cb` values, code
+/// block `j` at `j·N_cb` (`N_cb` shorter than `N` under LBRM). Empty when the
+/// block has no layout or `f` is shorter than the code blocks' `E_r`.
+pub fn dlsch_cb_llr_rm(f: &[f32], tbs: usize, r: f64, qm: usize, rv: u8, rm: RmParams) -> Vec<f32> {
+    let Some(l) = CbBuffer::new(tbs, r, rm) else {
+        return Vec::new();
     };
-    let ncb = g.n() - 2 * p.zc;
-    let mut cbf = cb.to_vec();
-    cbf.resize(ncb, 0.0);
-    let fstart = b_len.saturating_sub(2 * p.zc);
-    for v in cbf.iter_mut().take(p.k - 2 * p.zc).skip(fstart) {
-        *v = 1e6; // filler = known 0
+    let c = l.p.c;
+    let e_r: Vec<usize> = (0..c).map(|j| rm.e_r(f.len(), c, qm, j)).collect();
+    if e_r.iter().sum::<usize>() > f.len() {
+        return Vec::new();
     }
-    let mut full = vec![0f32; g.n()];
-    full[2 * p.zc..].copy_from_slice(&cbf);
-    let (info, converged) = g.decode(&full, max_iter, 0.75);
-    let b = &info[..b_len];
-    (
-        b[..tbs.min(b.len())].to_vec(),
-        converged,
-        tb_crc(tbs).check(b),
-    )
+    let k0 = k0_of(rv, l.p.bg, l.ncb, l.p.zc);
+    let mut out = vec![0f32; c * l.ncb];
+    let mut off = 0;
+    for (buf, &e) in out.chunks_mut(l.ncb).zip(&e_r) {
+        // Scatter E_r soft bits into the buffer, skipping (untransmitted) filler
+        // positions; do NOT pin filler (that happens once, at decode, after summing).
+        let bits = deinterleave(&f[off..off + e], qm);
+        off += e;
+        let (mut j, mut k) = (0usize, 0usize);
+        while k < bits.len() {
+            let pos = (k0 + j) % l.ncb;
+            if !l.filler[pos] {
+                buf[pos] += bits[k];
+                k += 1;
+            }
+            j += 1;
+        }
+    }
+    out
+}
+
+/// Decode accumulated circular buffers (the sum of one or more RVs'
+/// [`dlsch_cb_llr`] outputs for one TB) into `(tb_bits, converged, crc_ok)`;
+/// full circular buffer, see [`dlsch_decode_cb_rm`].
+pub fn dlsch_decode_cb(cb: &[f32], tbs: usize, r: f64, max_iter: usize) -> (Vec<u8>, bool, bool) {
+    dlsch_decode_cb_rm(cb, tbs, r, max_iter, RmParams::default())
+}
+
+/// Decode the accumulated buffers of [`dlsch_cb_llr_rm`]: per code block, pin
+/// the filler bits to known-0, prepend the 2·Zc punctured systematic bits,
+/// LDPC-decode and keep the info bits (dropping a CB-CRC24B); the TB-CRC over
+/// the concatenation decides. Combining several RVs before this call is what
+/// lets a TB that no single (re)transmission could decode succeed once enough
+/// redundancy has accumulated, code block by code block.
+pub fn dlsch_decode_cb_rm(
+    cb: &[f32],
+    tbs: usize,
+    r: f64,
+    max_iter: usize,
+    rm: RmParams,
+) -> (Vec<u8>, bool, bool) {
+    let fail = || (vec![0u8; tbs], false, false);
+    let Some(l) = CbBuffer::new(tbs, r, rm) else {
+        return fail();
+    };
+    if cb.len() != l.p.c * l.ncb {
+        return fail();
+    }
+    let n = l.g.n();
+    let mut b = Vec::with_capacity(l.p.c * l.p.k_info);
+    let mut all_conv = true;
+    for buf in cb.chunks(l.ncb) {
+        let mut full = vec![0f32; n];
+        for ((dst, &v), &fill) in full[2 * l.p.zc..].iter_mut().zip(buf).zip(&l.filler) {
+            *dst = if fill { 1e6 } else { v }; // filler = known 0
+        }
+        let (info, conv) = l.g.decode(&full, max_iter, 0.75);
+        all_conv &= conv;
+        b.extend_from_slice(&info[..l.p.k_info]);
+    }
+    let crc = tb_crc(tbs).check(&b);
+    b.truncate(tbs);
+    (b, all_conv, crc)
 }
 
 /// De-rate-match `E` soft bits to the full LDPC codeword LLRs (length
@@ -897,6 +934,79 @@ mod tests {
             let (_, _, crc) = dlsch_decode_bits(&llr, tbs, r, qm, rv, 30, full);
             assert!(!crc, "rv {rv}: decoded without the limited buffer");
         }
+    }
+
+    /// Soft buffers of every code block: a clean single transmission decodes
+    /// through the buffer API for 1–4 layers, with and without a limited
+    /// buffer that shortens `N_cb`, and every RV round-trips.
+    #[test]
+    fn multi_cb_soft_buffer_roundtrip() {
+        let mut rng = Rng(0xD15C_4A4E);
+        // A valid TBS (TS 38.214 §5.1.3.2: 8·C divides TBS + 24).
+        let (tbs, qm, r) = (30_024usize, 6usize, 0.6f64);
+        let p = seg_params(tbs, r);
+        assert!(p.c >= 4 && (tbs + 24) % (8 * p.c) == 0, "c = {}", p.c);
+        let tb: Vec<u8> = (0..tbs).map(|_| rng.bit()).collect();
+        let lbrm = 2 * p.c * (40 * p.zc) / 3;
+        for n_layers in 1..=4 {
+            for tbs_lbrm in [None, Some(lbrm)] {
+                let rm = RmParams { n_layers, tbs_lbrm };
+                let unit = qm * n_layers;
+                let e_len = ((tbs + 24) as f64 / r) as usize / unit * unit + 3 * unit;
+                for rv in 0..4u8 {
+                    let llr: Vec<f32> = dlsch_encode_rm(&tb, e_len, r, qm, rv, rm)
+                        .iter()
+                        .map(|&b| if b == 0 { 8.0 } else { -8.0 })
+                        .collect();
+                    let cb = dlsch_cb_llr_rm(&llr, tbs, r, qm, rv, rm);
+                    assert_eq!(cb.len(), p.c * rm.ncb(66 * p.zc, p.c));
+                    let (out, _, crc) = dlsch_decode_cb_rm(&cb, tbs, r, 30, rm);
+                    if rv == 0 {
+                        assert!(crc, "layers {n_layers} lbrm {tbs_lbrm:?}");
+                        assert_eq!(out, tb);
+                    }
+                }
+            }
+        }
+    }
+
+    /// HARQ soft combining of a multi-code-block TB: RV 0 alone fails at this
+    /// SNR, RV 0 + RV 2 combined code block by code block decodes.
+    #[test]
+    fn multi_cb_harq_soft_combining_recovers() {
+        let (tbs, qm, r) = (20_016usize, 2usize, 0.85);
+        let rm = RmParams {
+            n_layers: 2,
+            tbs_lbrm: Some(TBS_LBRM_DEFAULT_BITS),
+        };
+        assert!(seg_params(tbs, r).c > 1);
+        let unit = qm * rm.n_layers;
+        let e_len = ((tbs + 24) as f64 / r) as usize / unit * unit;
+        for sigma_x100 in (40..=120).rev().step_by(2) {
+            let sigma = sigma_x100 as f32 / 100.0;
+            let mut rng = Rng(0xC0FF_EE11);
+            let tb: Vec<u8> = (0..tbs).map(|_| rng.bit()).collect();
+            let mut tx = |rv: u8| -> Vec<f32> {
+                dlsch_encode_rm(&tb, e_len, r, qm, rv, rm)
+                    .iter()
+                    .map(|&b| {
+                        let x = (1.0 - 2.0 * b as f32) + rng.normal() * sigma;
+                        2.0 * x / (sigma * sigma)
+                    })
+                    .collect()
+            };
+            let (f0, f2) = (tx(0), tx(2));
+            let (_, _, c0) = dlsch_decode_bits(&f0, tbs, r, qm, 0, 40, rm);
+            let cb0 = dlsch_cb_llr_rm(&f0, tbs, r, qm, 0, rm);
+            let cb2 = dlsch_cb_llr_rm(&f2, tbs, r, qm, 2, rm);
+            let acc: Vec<f32> = cb0.iter().zip(&cb2).map(|(a, b)| a + b).collect();
+            let (bits, _, cc) = dlsch_decode_cb_rm(&acc, tbs, r, 40, rm);
+            if !c0 && cc {
+                assert_eq!(bits, tb);
+                return;
+            }
+        }
+        panic!("no SNR where combining a multi-CB TB strictly helps");
     }
 
     #[test]
