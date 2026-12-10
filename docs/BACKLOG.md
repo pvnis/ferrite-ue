@@ -117,12 +117,16 @@ transport (see `ARCHITECTURE.md`, radio backend section).
       spaces that monitor them; a non-fallback USS whose 0_1 has the fallback
       size (the case once SRS is configured) had its 0_1 payloads read with
       the 0_0 layout ("hopping" grants refused, no registration).
-- [ ] HARQ soft combining per code block in the PDSCH worker (currently
-      single-CB). Matters more with large TBs: a multi-CB TB whose rv0 is
-      lost cannot recover, since rv1 alone lacks the systematic bits at
-      high code rate and rv2 converges on the all-zero word (seen in the
-      ISAC twin, 2026-12-05). Needs per-CB buffers of N_cb (LBRM) and
-      per-CB CRC so decoded blocks are kept.
+- [x] 2026-12-10 HARQ soft combining per code block in the PDSCH worker
+      (was single-CB). A multi-CB TB whose rv0 was lost could not recover,
+      since rv1 alone lacks the systematic bits at high code rate and rv2
+      converges on the all-zero word (seen in the ISAC twin, 2026-12-05).
+      `dlsch_cb_llr_rm` now returns every code block's circular buffer
+      (C·N_cb, LBRM and the N_L·Q_m split) and `dlsch_decode_cb_rm` decodes
+      them all; a retransmission also keeps the initial transmission's
+      code rate (MCS 29–31 carry none). Test `multi_cb_harq_soft_combining_recovers`.
+      Open: keep code blocks whose CB-CRC already passed instead of
+      decoding every block of the combined buffer again (CPU only).
 - [ ] PUSCH with 1 DM-RS CDM group without data (data on the odd subcarriers
       of DM-RS symbols).
 - [ ] Double-symbol DM-RS (`maxLength = 2`), DL and UL.
