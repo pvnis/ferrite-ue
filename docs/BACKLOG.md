@@ -72,10 +72,16 @@ transport (see `ARCHITECTURE.md`, radio backend section).
          differences read a −1.3 dB echo at 7 samples as 8.5 dB SNR),
          capped at 30 dB; the MIMO equaliser interpolates the channel
          across subcarriers and removes the FD-OCC leakage between a CDM
-         group's ports (EVM 0.30 → < 0.05 on that echo). Open: echoes
-         beyond ~1 rad per RB (needs per-pair estimates); the same
-         interpolation in the single-antenna receiver; per-TRP CSI in the
-         gNB (ocudu#26).
+         group's ports (EVM 0.30 → < 0.05 on that echo). 2026-12-10
+         (branch `dl-rx-interp`): echoes beyond ~1 rad per RB with a
+         second, per-DM-RS-sample channel model (a local quadratic fit
+         per port over seven REs that also separates a CDM group's two
+         ports, used when it disagrees with the per-RB model by more
+         than its noise), the MMSE noise from those fits' residuals, and
+         the single-antenna receiver as the 1x1 case of the MIMO one (on
+         the DCI's DM-RS port). T1 dispersive (TDL-C 300 ns): DL TB
+         failures 2 % (three runs) instead of 7 %. Open: per-TRP CSI in
+         the gNB (ocudu#26).
       4. [x] 2026-11-18 Lab cell T8 (4 TX ports through ferrite-chanem to
          the UE's two; `lab.sh T8`): S28 passes, the gNB decodes the 11-bit
          reports (RI 2, i1,1 = 4, i1,3 = 1, i2 = 1, CQI 15 on the unfaded

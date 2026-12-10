@@ -840,29 +840,22 @@ impl PdschWorker {
             s
         };
         let n_layers = usize::from(g.n_layers.max(1));
-        let px = if grids_all.len() == 1 && n_layers == 1 {
-            pdsch::extract_pdsch(
-                grids,
-                sc_to_bin,
-                &alloc,
-                slot_in_frame,
-                if rm_enabled { Some(&skip) } else { None },
-            )
+        // One receiver for every grant: a single layer on one antenna is its
+        // 1×1 case, on the DM-RS port the DCI names (DCI 1_1 can put a
+        // single layer on port 1, 2 or 3, which the port-0 receiver misread).
+        let ports: Vec<u8> = if g.dmrs_ports.is_empty() {
+            vec![0]
         } else {
-            let ports: Vec<u8> = if g.dmrs_ports.is_empty() {
-                vec![0]
-            } else {
-                g.dmrs_ports.clone()
-            };
-            pdsch::extract_pdsch_mimo(
-                grids_all,
-                sc_to_bin,
-                &alloc,
-                slot_in_frame,
-                if rm_enabled { Some(&skip) } else { None },
-                &ports,
-            )
+            g.dmrs_ports.clone()
         };
+        let px = pdsch::extract_pdsch_mimo(
+            grids_all,
+            sc_to_bin,
+            &alloc,
+            slot_in_frame,
+            if rm_enabled { Some(&skip) } else { None },
+            &ports,
+        );
         let sinr = if px.evm > 1e-6 {
             -20.0 * px.evm.log10()
         } else {
