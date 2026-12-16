@@ -530,8 +530,9 @@ pub struct WorkerConfig {
     pub scrambling_id: Option<u16>,
     pub dmrs_scrambling_id0: Option<u16>,
     pub csi_patterns: Vec<csi::CsiRsPattern>,
-    /// (measurement, period, offset, (codebook, highest rank)).
-    pub csi_meas: Vec<(csi::CsiRsMeasurement, u32, u32, (Codebook, u8))>,
+    /// (measurement, period, offset, (codebook, highest rank), transmission
+    /// point that sends it).
+    pub csi_meas: Vec<(csi::CsiRsMeasurement, u32, u32, (Codebook, u8), Option<u8>)>,
     pub csi_rate_match_enabled: bool,
     /// `TBS_LBRM` (bits) of the UE's C-/TC-RNTI PDSCHs: from `maxMIMO-Layers`
     /// once configured, else OCUDU's default (TS 38.212 §5.4.2.1).
@@ -679,7 +680,7 @@ impl PdschWorker {
         // from every antenna; otherwise the single-port TRS gives the CQI
         // alone (rank 1).
         let mut single = None;
-        for (m, period, offset, (codebook, max_rank)) in &self.cfg.csi_meas {
+        for (m, period, offset, (codebook, max_rank), tp) in &self.cfg.csi_meas {
             if !csi::csi_rs_slots(*period, *offset, slot) {
                 continue;
             }
@@ -710,11 +711,12 @@ impl PdschWorker {
                     ri: e.ri,
                     pmi: e.pmi,
                     nof_ports: codebook.nof_ports(),
+                    tp: *tp,
                 });
             }
-            single.get_or_insert(m);
+            single.get_or_insert((m, *tp));
         }
-        let m = single?;
+        let (m, tp) = single?;
         let sinr = csi::measure_csi_rs_sinr(&grids[m.symbol], sc_to_bin, m, slot.slot as u32);
         Some(CsiIndication {
             slot,
@@ -724,6 +726,7 @@ impl PdschWorker {
             ri: 1,
             pmi: Pmi::default(),
             nof_ports: 1,
+            tp,
         })
     }
 

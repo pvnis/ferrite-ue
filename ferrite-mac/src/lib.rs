@@ -157,6 +157,9 @@ pub struct CsiReportMacConfig {
     pub quantity: ferrite_fapi::config::CsiReportQuantity,
     pub codebook: ferrite_ran::codebook::Codebook,
     pub allowed_ranks: Vec<u8>,
+    /// The transmission point whose CSI-RS the report measures, in a
+    /// multi-TRP cell (one report per point); `None` takes any measurement.
+    pub tp: Option<u8>,
 }
 
 /// The MAC configuration (from RRC).

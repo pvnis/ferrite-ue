@@ -462,6 +462,7 @@ fn attach_flow() {
         quantity: ferrite_fapi::config::CsiReportQuantity::Cqi,
         codebook: ferrite_ran::codebook::Codebook::OnePort,
         allowed_ranks: vec![1],
+        tp: None,
     }];
     mac.reconfigure(c);
     let ul2 = UlGrant {

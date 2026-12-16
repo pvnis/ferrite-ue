@@ -70,6 +70,10 @@ pub struct SenseTapParams {
     pub record_path: Option<PathBuf>,
     /// Index of the illuminating cell in the sensing site (the DU's cell index).
     pub illuminator: u8,
+    /// The sensing site's illuminator of each transmission point of a
+    /// multi-TRP cell, by point: point `k` is `illuminators[k]`, or
+    /// `illuminator + k` past the list.
+    pub illuminators: Vec<u8>,
     /// Receiver index of this UE in the sensing system; it must not be an RU's.
     pub receiver: u8,
     /// The UE antenna's position in the sensing site's frame, metres.
@@ -182,8 +186,9 @@ impl SenseTap {
             })
             .map_err(Error::Io)?;
         log::info!(
-            "sensing tap: illuminator {} receiver {}{}{}{}",
+            "sensing tap: illuminator {} (per transmission point {:?}) receiver {}{}{}{}",
             params.illuminator,
+            params.illuminators,
             params.receiver,
             params.shm_name.as_ref().map_or(String::new(), |n| format!(
                 ", ring {}",
@@ -250,6 +255,20 @@ fn send(_p: &Publisher, _rec: &[u8]) -> Result<bool> {
     Ok(false)
 }
 
+/// The sensing site's illuminator of a transmission point (TRS resource set
+/// order, `PhyConfig::assign_transmission_points`); `None` for a resource whose
+/// point is unknown, whose records are left out.
+fn illuminator_of(params: &SenseTapParams, tp: Option<u8>) -> Option<u8> {
+    let k = tp?;
+    Some(
+        params
+            .illuminators
+            .get(usize::from(k))
+            .copied()
+            .unwrap_or_else(|| params.illuminator.saturating_add(k)),
+    )
+}
+
 /// The records of `slot`: one per TRS resource on it, and one per transmit
 /// port of each two- or four-port measurement CSI-RS on it (rows 3 and 4,
 /// despread per port: `rs_id` 1 + port, the port's channel per RB);
@@ -266,10 +285,14 @@ pub(crate) fn tap_records(
     let mut out: Vec<Vec<u8>> = cfg
         .csi_meas
         .iter()
-        .filter(|(m, period, offset, _)| {
+        .filter(|(m, period, offset, _, _)| {
             m.row == CsiRsRow::Row1 && ferrite_phy::csi::csi_rs_slots(*period, *offset, slot)
         })
-        .filter_map(|(m, period, _, _)| {
+        .filter_map(|(m, period, _, _, tp)| {
+            let Some(illuminator) = illuminator_of(params, *tp) else {
+                log::debug!("sensing tap: TRS of an unknown transmission point skipped");
+                return None;
+            };
             if m.start_rb != 0 {
                 log::debug!(
                     "sensing tap: TRS from CRB {} skipped (the sensor counts from CRB 0)",
@@ -296,7 +319,7 @@ pub(crate) fn tap_records(
                 sfn: slot.sfn,
                 slot: slot.slot,
                 symbol: m.symbol as u8,
-                illuminator: params.illuminator,
+                illuminator,
                 receiver: params.receiver,
                 nof_ant: grids_all.len() as u8,
                 nof_re: n as u16,
@@ -314,12 +337,16 @@ pub(crate) fn tap_records(
             Some(encode(&header, &samples))
         })
         .collect();
-    for (m, period, offset, (codebook, _)) in &cfg.csi_meas {
+    for (m, period, offset, (codebook, _), tp) in &cfg.csi_meas {
         if !matches!(m.row, CsiRsRow::Row3 | CsiRsRow::Row4)
             || !ferrite_phy::csi::csi_rs_slots(*period, *offset, slot)
         {
             continue;
         }
+        let Some(illuminator) = illuminator_of(params, *tp) else {
+            log::debug!("sensing tap: CSI-RS of an unknown transmission point skipped");
+            continue;
+        };
         if m.start_rb != 0 {
             log::debug!(
                 "sensing tap: CSI-RS from CRB {} skipped (the sensor counts from CRB 0)",
@@ -356,7 +383,7 @@ pub(crate) fn tap_records(
                 sfn: slot.sfn,
                 slot: slot.slot,
                 symbol: m.symbol as u8,
-                illuminator: params.illuminator,
+                illuminator,
                 receiver: params.receiver,
                 nof_ant: views.len() as u8,
                 nof_re: m.n_rb as u16,

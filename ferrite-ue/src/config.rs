@@ -185,6 +185,11 @@ pub struct Cli {
     /// Sensing tap: the illuminating cell's index in the sensing site (default 0).
     #[arg(long)]
     pub sense_illuminator: Option<u8>,
+    /// Sensing tap: the sensing site's illuminator of each transmission point
+    /// of a multi-TRP cell, as `i0,i1,...` (point `k` is the cell's `k`-th TRS
+    /// resource set); by default `--sense-illuminator` plus the point.
+    #[arg(long, value_delimiter = ',')]
+    pub sense_illuminators: Option<Vec<u8>>,
     /// Sensing tap: this UE's receiver index in the sensing system, distinct
     /// from every RU's (default 16).
     #[arg(long)]
@@ -452,6 +457,7 @@ fn sense_tap(cli: &Cli) -> Result<Option<ferrite_l1::sense_tap::SenseTapParams>,
         zmq_bind: cli.sense_zmq.clone(),
         record_path: cli.sense_record.clone(),
         illuminator: cli.sense_illuminator.unwrap_or(0),
+        illuminators: cli.sense_illuminators.clone().unwrap_or_default(),
         receiver: cli.sense_receiver.unwrap_or(16),
         position_m,
         cpi_occasions: cli.sense_cpi_occasions.unwrap_or(16),
@@ -480,6 +486,17 @@ mod tests {
         .unwrap();
         assert_eq!(p.position_m, Some([-30.0, -40.0, 1.5]));
         assert_eq!((p.illuminator, p.receiver, p.cpi_occasions), (0, 16, 16));
+        assert!(p.illuminators.is_empty());
+        let p = parse(&[
+            "ferrite-ue",
+            "--sense-record",
+            "t.bin",
+            "--sense-illuminators",
+            "3,1",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(p.illuminators, vec![3, 1]);
         assert!(parse(&[
             "ferrite-ue",
             "--sense-record",
