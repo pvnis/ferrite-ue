@@ -419,6 +419,7 @@ pub fn cell_from_sib1(
             ..PucchConfig::default()
         },
         csi_reports: Vec::new(),
+        csi_sets: CsiResourceSets::default(),
         harq_codebook_dynamic: true,
         ul_amplitude: 0.5,
         tx_full_scale_dbm: None,
@@ -644,6 +645,7 @@ fn csi_rs_resource_of(
     zero_power: bool,
     scrambling_id: u16,
     trs: bool,
+    qcl_tci: Option<u8>,
 ) -> CsiRsResource {
     CsiRsResource {
         zero_power,
@@ -664,6 +666,8 @@ fn csi_rs_resource_of(
         offset_slots: po.map_or(0, |p| p.offset),
         scrambling_id,
         trs,
+        qcl_tci,
+        tp: None,
     }
 }
 
@@ -789,6 +793,19 @@ pub fn apply_cell_group_bwp(
             phy.pdsch.tdra = tdra_rows_pdsch(rows);
         }
         phy.pdsch.vrb_to_prb_interleaver = p.vrb_to_prb_interleaver;
+        // TCI states whose QCL source is a CSI-RS: a transmission point's TRS
+        // in a multi-TRP cell (`PhyConfig::assign_transmission_points`).
+        for id in &p.tci_states_to_release_list {
+            phy.csi_sets.tci_csi_rs_sources.retain(|t| t.0 != *id);
+        }
+        for t in &p.tci_states_to_add_mod_list {
+            phy.csi_sets
+                .tci_csi_rs_sources
+                .retain(|x| x.0 != t.tci_state_id);
+            if let cm::ReferenceSignal::CsiRs(res) = t.qcl_type1.reference_signal {
+                phy.csi_sets.tci_csi_rs_sources.push((t.tci_state_id, res));
+            }
+        }
         // ZP CSI-RS the PDSCH is rate-matched around (periodic set only):
         // release / add-mod by resource id — a later reconfiguration that
         // carries a pdsch-Config without these lists keeps the resources.
@@ -808,6 +825,7 @@ pub fn apply_cell_group_bwp(
                 true,
                 0,
                 false,
+                None,
             ));
         }
     }
@@ -846,7 +864,39 @@ pub fn apply_cell_group_bwp(
                 false,
                 r.scrambling_id,
                 trs,
+                r.qcl_info_periodic_csi_rs,
             ));
+        }
+        // The sets and resource configurations, by id, for the resources'
+        // transmission points and the reports' resources.
+        let sets = &mut phy.csi_sets;
+        for id in &m.nzp_csi_rs_resource_set_to_release_list {
+            sets.nzp_sets.retain(|s| s.0 != *id);
+        }
+        for set in &m.nzp_csi_rs_resource_set_to_add_mod_list {
+            sets.nzp_sets.retain(|s| s.0 != set.nzp_csi_resource_set_id);
+            sets.nzp_sets.push((
+                set.nzp_csi_resource_set_id,
+                set.nzp_csi_rs_resources.clone(),
+                set.trs_info,
+            ));
+        }
+        for id in &m.csi_resource_config_to_release_list {
+            sets.resource_configs.retain(|c| c.0 != *id);
+        }
+        for rc in &m.csi_resource_config_to_add_mod_list {
+            sets.resource_configs
+                .retain(|c| c.0 != rc.csi_resource_config_id);
+            if let acsi::CsiResourceSetList::NzpCsiRsSsb {
+                nzp_csi_rs_resource_set_list,
+                ..
+            } = &rc.csi_rs_resource_set_list
+            {
+                sets.resource_configs.push((
+                    rc.csi_resource_config_id,
+                    nzp_csi_rs_resource_set_list.clone(),
+                ));
+            }
         }
         for id in &m.csi_report_config_to_release_list {
             phy.csi_reports.retain(|c| c.report_id != *id);
@@ -901,6 +951,8 @@ pub fn apply_cell_group_bwp(
                         .codebook_config
                         .as_ref()
                         .map_or(0x01, |c| c.ri_restriction),
+                    channel_resource_config: rc.resources_for_channel_measurement,
+                    tp: None,
                 });
             }
         }
@@ -1250,6 +1302,7 @@ pub fn apply_cell_group_bwp(
             _ => (1, 14),
         },
     };
+    phy.assign_transmission_points();
     mac.csi_reports = phy
         .csi_reports
         .iter()
@@ -1260,6 +1313,7 @@ pub fn apply_cell_group_bwp(
             quantity: r.quantity,
             codebook: r.codebook,
             allowed_ranks: r.allowed_ranks(),
+            tp: r.tp,
         })
         .collect();
     mac.csi_enabled = !mac.csi_reports.is_empty();

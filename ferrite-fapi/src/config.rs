@@ -545,6 +545,13 @@ pub struct CsiRsResource {
     pub scrambling_id: u16,
     /// True for a TRS (nzp set with trs-Info) — used for timing/CQI measurement.
     pub trs: bool,
+    /// `qcl-InfoPeriodicCSI-RS`: the TCI state that is the QCL source of a
+    /// periodic NZP resource.
+    pub qcl_tci: Option<u8>,
+    /// The transmission point that sends the resource
+    /// ([`PhyConfig::assign_transmission_points`]); `None` when the cell has
+    /// several and the resource's QCL source names none of their TRS.
+    pub tp: Option<u8>,
 }
 
 /// Periodic CSI report on PUCCH (`CSI-ReportConfig.periodic`).
@@ -564,6 +571,26 @@ pub struct CsiReportConfig {
     /// `typeI-SinglePanel-ri-Restriction` (TS 38.214 §5.2.2.2.1: bit `i`,
     /// r0 = LSB, allows rank `i + 1`); `0x01` without a codebook.
     pub ri_restriction: u8,
+    /// `resourcesForChannelMeasurement`: the `CSI-ResourceConfigId` whose
+    /// NZP CSI-RS the report measures.
+    pub channel_resource_config: u8,
+    /// The transmission point whose CSI-RS the report measures (the first
+    /// resource of its channel measurement resources); `None` when unknown.
+    pub tp: Option<u8>,
+}
+
+/// The NZP CSI-RS resource sets and CSI resource configurations of the
+/// `CSI-MeasConfig`, by id, which the transmission points and the reports'
+/// resources are resolved from.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct CsiResourceSets {
+    /// `(nzp-CSI-ResourceSetId, resources, trs-Info)`.
+    pub nzp_sets: Vec<(u8, Vec<u8>, bool)>,
+    /// `(csi-ResourceConfigId, NZP CSI-RS resource set ids)`.
+    pub resource_configs: Vec<(u8, Vec<u8>)>,
+    /// The TCI states (`PDSCH-Config`) whose QCL source is a CSI-RS:
+    /// `(tci-StateId, NZP-CSI-RS-ResourceId)`.
+    pub tci_csi_rs_sources: Vec<(u8, u8)>,
 }
 
 /// `CSI-ReportConfig.reportQuantity`, the part the UE implements (TS 38.214
@@ -658,6 +685,9 @@ pub struct PhyConfig {
     pub pusch: PuschConfig,
     pub pucch: PucchConfig,
     pub csi_reports: Vec<CsiReportConfig>,
+    /// The sets, resource configurations and TCI QCL sources the CSI-RS
+    /// resources' transmission points are resolved from.
+    pub csi_sets: CsiResourceSets,
     /// SRS resources (`SRS-Config`), one antenna port each.
     pub srs: Vec<SrsResourceConfig>,
     /// `pdsch-HARQ-ACK-Codebook` dynamic (true) / semi-static.
@@ -673,6 +703,67 @@ pub struct PhyConfig {
 }
 
 impl PhyConfig {
+    /// Resolve the transmission point of each NZP CSI-RS resource and CSI
+    /// report. In a multi-TRP cell each transmission point sends its own TRS
+    /// resource set and is the QCL source of its own TCI state, and each
+    /// point's measurement CSI-RS is quasi co-located with that state
+    /// (`qcl-InfoPeriodicCSI-RS`). Transmission point `k` is the `k`-th TRS
+    /// set by `nzp-CSI-ResourceSetId`; a TRS resource takes its set's point,
+    /// another resource the point of the TRS its TCI state's QCL source is.
+    /// With one TRS set or none every resource is point 0.
+    pub fn assign_transmission_points(&mut self) {
+        let mut trs_sets: Vec<&(u8, Vec<u8>, bool)> =
+            self.csi_sets.nzp_sets.iter().filter(|s| s.2).collect();
+        trs_sets.sort_by_key(|s| s.0);
+        let multi = trs_sets.len() > 1;
+        let tp_of_trs = |id: u8| {
+            trs_sets
+                .iter()
+                .position(|s| s.1.contains(&id))
+                .map(|k| k as u8)
+        };
+        let tp_of_tci = |tci: u8| {
+            self.csi_sets
+                .tci_csi_rs_sources
+                .iter()
+                .find(|(t, _)| *t == tci)
+                .and_then(|(_, src)| tp_of_trs(*src))
+        };
+        let tps: Vec<Option<u8>> = self
+            .pdsch
+            .csi_rs_rate_match
+            .iter()
+            .map(|r| {
+                if r.zero_power {
+                    None
+                } else if !multi {
+                    Some(0)
+                } else if r.trs {
+                    tp_of_trs(r.id)
+                } else {
+                    r.qcl_tci.and_then(tp_of_tci)
+                }
+            })
+            .collect();
+        for (r, tp) in self.pdsch.csi_rs_rate_match.iter_mut().zip(tps) {
+            r.tp = tp;
+        }
+        let nzp = self.pdsch.csi_rs_rate_match.clone();
+        for c in &mut self.csi_reports {
+            c.tp = self
+                .csi_sets
+                .resource_configs
+                .iter()
+                .find(|(id, _)| *id == c.channel_resource_config)
+                .and_then(|(_, sets)| sets.first())
+                .and_then(|set| self.csi_sets.nzp_sets.iter().find(|s| s.0 == *set))
+                .and_then(|s| s.1.first())
+                .and_then(|res| nzp.iter().find(|r| !r.zero_power && r.id == *res))
+                .and_then(|r| r.tp)
+                .or((!multi).then_some(0));
+        }
+    }
+
     /// The configuration known right after the MIB, before SIB1: the initial
     /// DL/UL BWP equals CORESET#0, the Type0-PDCCH CSS is `ss0_index`, every
     /// dedicated part is at its default. The engine starts from this and RRC
@@ -763,6 +854,7 @@ impl PhyConfig {
             pusch: PuschConfig::default(),
             pucch: PucchConfig::default(),
             csi_reports: Vec::new(),
+            csi_sets: CsiResourceSets::default(),
             srs: Vec::new(),
             harq_codebook_dynamic: true,
             ul_amplitude: 0.5,
@@ -793,6 +885,85 @@ mod tests {
         }
     }
 
+    /// The twin's multi-TRP cell: TRS sets 1 and 2 (points 0 and 1), TCI
+    /// states 1 and 2 quasi co-located with each set's first resource, a
+    /// measurement CSI-RS per point (resources 0 and 9) quasi co-located with
+    /// each state, and a report per point.
+    #[test]
+    fn transmission_points_follow_the_trs_sets_and_the_qcl() {
+        let res = |id: u8, trs: bool, qcl_tci: Option<u8>| CsiRsResource {
+            zero_power: false,
+            id,
+            row: if trs { 1 } else { 0 },
+            nof_ports: if trs { 1 } else { 4 },
+            freq_bits: 1,
+            first_symbol: 4,
+            second_symbol: None,
+            density_x2: if trs { 6 } else { 2 },
+            start_rb: 0,
+            n_rb: 52,
+            period_slots: 40,
+            offset_slots: 7,
+            scrambling_id: 1,
+            trs,
+            qcl_tci,
+            tp: None,
+        };
+        let report = |id: u8, cfg: u8| CsiReportConfig {
+            report_id: id,
+            period_slots: 40,
+            offset_slots: 9 + 20 * u16::from(id),
+            pucch_resource: 8,
+            cqi_table: 0,
+            quantity: CsiReportQuantity::RiPmiCqi,
+            codebook: ferrite_ran::codebook::Codebook::SinglePanel { n1: 2, n2: 1 },
+            ri_restriction: 0x0f,
+            channel_resource_config: cfg,
+            tp: None,
+        };
+        let nm = Numerology::from_scs_khz(30).unwrap();
+        let mut phy = PhyConfig::initial(DuplexMode::Tdd, nm, nm, 1, 48, 2, 2, 0, 0);
+        phy.pdsch.csi_rs_rate_match = std::iter::once(res(0, false, Some(1)))
+            .chain((1..9).map(|id| res(id, true, Some(0))))
+            .chain(std::iter::once(res(9, false, Some(2))))
+            .collect();
+        phy.csi_sets = CsiResourceSets {
+            nzp_sets: vec![
+                (0, vec![0], false),
+                (1, vec![1, 2, 3, 4], true),
+                (2, vec![5, 6, 7, 8], true),
+                (3, vec![9], false),
+            ],
+            resource_configs: vec![(0, vec![0]), (2, vec![1]), (3, vec![2]), (4, vec![3])],
+            tci_csi_rs_sources: vec![(1, 1), (2, 5)],
+        };
+        phy.csi_reports = vec![report(0, 0), report(1, 4)];
+        phy.assign_transmission_points();
+        let tps: Vec<Option<u8>> = phy.pdsch.csi_rs_rate_match.iter().map(|r| r.tp).collect();
+        assert_eq!(tps[0], Some(0));
+        assert_eq!(&tps[1..5], &[Some(0); 4]);
+        assert_eq!(&tps[5..9], &[Some(1); 4]);
+        assert_eq!(tps[9], Some(1));
+        assert_eq!(
+            (phy.csi_reports[0].tp, phy.csi_reports[1].tp),
+            (Some(0), Some(1))
+        );
+
+        // A measurement CSI-RS quasi co-located with the SSB (TCI state 0) in a
+        // multi-TRP cell names no point; with one TRS set every resource is
+        // point 0.
+        phy.pdsch.csi_rs_rate_match[9].qcl_tci = Some(0);
+        phy.assign_transmission_points();
+        assert_eq!(
+            (phy.pdsch.csi_rs_rate_match[9].tp, phy.csi_reports[1].tp),
+            (None, None)
+        );
+        phy.csi_sets.nzp_sets.retain(|s| s.0 != 2);
+        phy.assign_transmission_points();
+        assert!(phy.pdsch.csi_rs_rate_match.iter().all(|r| r.tp == Some(0)));
+        assert_eq!(phy.csi_reports[1].tp, Some(0));
+    }
+
     #[test]
     fn allowed_ranks_follow_ts_38_214_bit_order() {
         let c = |r: u8| CsiReportConfig {
@@ -804,6 +975,8 @@ mod tests {
             quantity: CsiReportQuantity::RiPmiCqi,
             codebook: ferrite_ran::codebook::Codebook::TwoPort,
             ri_restriction: r,
+            channel_resource_config: 0,
+            tp: Some(0),
         };
         assert_eq!(c(0b0000_0011).allowed_ranks(), vec![1, 2]);
         assert_eq!(c(0b0000_0001).allowed_ranks(), vec![1]);

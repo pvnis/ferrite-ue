@@ -1564,6 +1564,7 @@ fn worker_config(
                 r.period_slots as u32,
                 r.offset_slots as u32,
                 csi_codebook(cfg, r.nof_ports),
+                r.tp,
             ));
         }
     }
@@ -1635,6 +1636,8 @@ mod tests {
             offset_slots: 2,
             scrambling_id: 0,
             trs: true,
+            qcl_tci: None,
+            tp: Some(0),
         };
         assert_eq!(csi_rs_rbs(&r, 0, 51), (0, 51));
         assert_eq!(csi_rs_rbs(&r, 0, 106), (0, 52));

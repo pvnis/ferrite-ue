@@ -227,6 +227,9 @@ pub struct CsiIndication {
     pub nof_ports: u8,
     /// Wideband RSRP in dBFS (relative to full scale), for cell quality.
     pub rsrp_dbfs: f32,
+    /// The transmission point that sent the measured CSI-RS (`None` when
+    /// unknown), whose CSI report the measurement belongs to.
+    pub tp: Option<u8>,
 }
 
 /// RACH.indication (UE side): the requested preamble was transmitted.
