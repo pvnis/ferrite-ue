@@ -510,6 +510,73 @@ pub fn parse(b: &[u8]) -> Result<Message> {
     })
 }
 
+/// When the schedule messages arrive against the received samples: the lead
+/// of each message, in slots, over the slot whose samples the engine has
+/// just read (negative: the message came after its slot's samples). A message
+/// up to the delay line's length late is still tapped; one later is lost.
+#[derive(Clone, Debug, Default)]
+pub struct ScheduleTiming {
+    /// Messages per lead, from [`Self::MIN_LEAD`] to [`Self::MAX_LEAD`] slots
+    /// (the ends gather everything beyond).
+    counts: Vec<u64>,
+    pub messages: u64,
+    /// Messages after their slot's samples, tapped through the delay line.
+    pub late: u64,
+    /// Messages after the delay line had released their slot.
+    pub lost: u64,
+}
+
+impl ScheduleTiming {
+    pub const MIN_LEAD: i64 = -64;
+    pub const MAX_LEAD: i64 = 64;
+
+    /// Counts a message `lead` slots ahead of the samples, with a delay line
+    /// of `delay` slots.
+    pub fn record(&mut self, lead: i64, delay: u32) {
+        if self.counts.is_empty() {
+            self.counts = vec![0; (Self::MAX_LEAD - Self::MIN_LEAD + 1) as usize];
+        }
+        let i = lead.clamp(Self::MIN_LEAD, Self::MAX_LEAD) - Self::MIN_LEAD;
+        self.counts[i as usize] += 1;
+        self.messages += 1;
+        if lead < 0 {
+            if -lead > i64::from(delay) {
+                self.lost += 1;
+            } else {
+                self.late += 1;
+            }
+        }
+    }
+
+    /// The lead below which a fraction `q` of the messages fall, in slots.
+    pub fn quantile(&self, q: f64) -> Option<i64> {
+        let target = (q * self.messages as f64).ceil().max(1.0) as u64;
+        let mut acc = 0;
+        for (i, c) in self.counts.iter().enumerate() {
+            acc += c;
+            if acc >= target {
+                return Some(i as i64 + Self::MIN_LEAD);
+            }
+        }
+        None
+    }
+
+    /// One line for the log.
+    pub fn summary(&self) -> String {
+        let q = |x| self.quantile(x).map_or("-".into(), |v| v.to_string());
+        format!(
+            "{} messages, lead over the received samples min {} p1 {} p50 {} max {} slots, {} late (delay line), {} lost",
+            self.messages,
+            q(0.0),
+            q(0.01),
+            q(0.5),
+            q(1.0),
+            self.late,
+            self.lost
+        )
+    }
+}
+
 /// Subscribes to the DU's schedule and parses it on its own thread; the
 /// engine takes the messages without blocking.
 pub struct ScheduleReceiver {
@@ -713,6 +780,18 @@ mod tests {
         assert_eq!(p.mapping, CceToReg::NonInterleaved);
         assert_eq!((p.n_id_dmrs, p.cce_index, p.aggregation_level), (11, 4, 4));
         assert_eq!(p.payload, vec![1, 0, 1, 1, 0, 0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn timing_counts_late_and_lost_messages() {
+        let mut t = ScheduleTiming::default();
+        for lead in [9, 9, 10, 8, -2, -12] {
+            t.record(lead, 8);
+        }
+        assert_eq!((t.messages, t.late, t.lost), (6, 1, 1));
+        assert_eq!(t.quantile(0.0), Some(-12));
+        assert_eq!(t.quantile(0.5), Some(8));
+        assert_eq!(t.quantile(1.0), Some(10));
     }
 
     #[test]

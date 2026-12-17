@@ -21,7 +21,8 @@
 //! The DM-RS records are channel estimates (sequence type 4): the listener has
 //! divided out the DM-RS and its power offset. A PDSCH's DM-RS carries its
 //! precoding, so the channel is the precoded one; the record's transmit beam is
-//! the PDU's first beam.
+//! a tag of the precoding weights ([`precoder_tag`]), the PDU's first beam
+//! without weights.
 
 use crate::cell::CellGeometry;
 use crate::dl_schedule::{CceToReg, CsiRs, Message, Pdcch, Pdsch, Pdu, ALL_TRANSMIT_POINTS};
@@ -210,6 +211,26 @@ fn csi_rs_records(ctx: &SlotContext, illuminator: u8, c: &CsiRs, out: &mut Vec<V
     }
 }
 
+/// The transmit beam a PDSCH's DM-RS records carry: with precoding weights
+/// over several ports, a tag of the weights (bit 15 set, never
+/// [`DEFAULT_BEAM`]), so that the sensor's beam-change rule starts a new CPI
+/// when the precoder changes, as a UE's PMI does; else the PDU's first beam.
+pub(crate) fn precoder_tag(p: &crate::dl_schedule::Precoding) -> u16 {
+    if p.weights.is_empty() || p.nof_ports <= 1 {
+        return p.first_beam().unwrap_or(DEFAULT_BEAM);
+    }
+    // FNV-1a over the weights quantised to 1/1024.
+    let mut h: u32 = 0x811c_9dc5;
+    for w in p.weights.iter().flatten() {
+        for v in [w.re, w.im] {
+            for b in ((v * 1024.0).round() as i32).to_le_bytes() {
+                h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
+            }
+        }
+    }
+    0x8000 | (h % 0x7FFF) as u16
+}
+
 fn amplitude(db: f32) -> f32 {
     10f32.powf(db / 20.0)
 }
@@ -241,7 +262,7 @@ fn pdsch_dmrs_records(ctx: &SlotContext, illuminator: u8, p: &Pdsch, out: &mut V
         return;
     }
     let gain = 1.0 / (2.0 * amplitude(p.dmrs_power_db));
-    let beam = p.precoding.first_beam().unwrap_or(DEFAULT_BEAM);
+    let beam = precoder_tag(&p.precoding);
     for l in p.dmrs_symbols() {
         let seq = pdsch_dmrs_sequence(
             p.dmrs_scrambling_id,
@@ -559,6 +580,35 @@ mod tests {
         for i in 0..18 {
             assert!(sample(&recs[0], i).norm() < 1e-5);
         }
+    }
+
+    /// Equal weights give equal tags; other weights another; no weights the beam.
+    #[test]
+    fn precoder_tag_follows_the_weights() {
+        use num_complex::Complex32;
+        let w = |a: f32| Precoding {
+            prg_size: 275,
+            nof_layers: 1,
+            nof_ports: 4,
+            beams: vec![vec![0; 4]],
+            weights: vec![vec![
+                Complex32::new(0.5, 0.0),
+                Complex32::new(0.0, a),
+                Complex32::new(-0.5, 0.0),
+                Complex32::new(0.0, -a),
+            ]],
+        };
+        let t = precoder_tag(&w(0.5));
+        assert_eq!(t, precoder_tag(&w(0.5)));
+        assert_ne!(t, precoder_tag(&w(-0.5)));
+        assert!(t & 0x8000 != 0 && t != DEFAULT_BEAM);
+        assert_eq!(
+            precoder_tag(&Precoding {
+                beams: vec![vec![7]],
+                ..Precoding::default()
+            }),
+            7
+        );
     }
 
     /// A common burst of a multi-TRP cell names no single illuminator.

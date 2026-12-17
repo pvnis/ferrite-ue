@@ -88,6 +88,9 @@ pub struct SenseTapParams {
     /// TRS period in slots, for the occasion index of the records taken from
     /// the schedule (which names a TRS slot, not its period).
     pub trs_period_slots: u32,
+    /// Slots the samples wait for their schedule: a message up to this late
+    /// is still tapped.
+    pub dl_schedule_delay_slots: u32,
 }
 
 /// The UE's loop state when a slot was read: what was applied to its samples.

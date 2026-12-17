@@ -151,6 +151,10 @@ enum WorkerCmd {
     Stop,
 }
 
+/// A received slot in the schedule's delay line: its samples per antenna and
+/// the loop state they were read with.
+type DelayedSlot = (SlotPoint, Arc<Vec<Vec<Iq>>>, TapLoopState);
+
 /// Everything derived once the cell is known.
 struct Synced {
     clock: SampleClock,
@@ -343,6 +347,10 @@ pub struct Engine<'a> {
     schedule_rx: Option<crate::dl_schedule::ScheduleReceiver>,
     /// Schedule messages by slot index, kept until their slot's samples arrive.
     schedule: BTreeMap<u64, Vec<crate::dl_schedule::Message>>,
+    /// Received slots waiting for their schedule (the delay line).
+    schedule_delay: std::collections::VecDeque<DelayedSlot>,
+    /// Arrival of the schedule messages against the received samples.
+    schedule_timing: crate::dl_schedule::ScheduleTiming,
     pending_prach: Vec<(SlotPoint, PrachOccasion, u8)>,
     /// PDSCH jobs handed to the worker whose RX_Data has not come back yet.
     outstanding_jobs: usize,
@@ -587,6 +595,8 @@ pub fn run(
         pending_dl: BTreeMap::new(),
         schedule_rx,
         schedule: BTreeMap::new(),
+        schedule_delay: std::collections::VecDeque::new(),
+        schedule_timing: Default::default(),
         pending_prach: Vec::new(),
         outstanding_jobs: 0,
         tx_enabled: false,
@@ -1264,10 +1274,11 @@ impl<'a> Engine<'a> {
     }
 
     /// Take the DU's schedule messages received so far, keep those of this
-    /// cell, and hand the slot and its messages to the worker's sensing tap.
-    /// The DU publishes a few slots ahead of the air; a message for a slot
-    /// already gone is dropped. Nothing is tapped before SIB1, whose carrier
-    /// places CRB 0.
+    /// cell, and hand a slot and its messages to the worker's sensing tap.
+    /// The DU publishes a few slots ahead of the air; the received slots
+    /// still wait `dl_schedule_delay_slots` in a delay line, so that a
+    /// message that comes that much late is still used. Nothing is tapped
+    /// before SIB1, whose carrier places CRB 0.
     fn tap_schedule(
         &mut self,
         s: &Synced,
@@ -1278,26 +1289,56 @@ impl<'a> Engine<'a> {
         let Some(rx) = self.schedule_rx.as_ref() else {
             return;
         };
+        let delay = self
+            .params
+            .sense_tap
+            .as_ref()
+            .map_or(0, |t| t.dl_schedule_delay_slots);
         let cycle = 1024 * u64::from(slot.slots_per_frame());
         let now = slot.index();
+        // Signed distance from `a` to `b` in slots, across the SFN wrap.
+        let ahead = |a: u64, b: u64| {
+            let d = (b + cycle - a) % cycle;
+            if d < cycle / 2 {
+                d as i64
+            } else {
+                d as i64 - cycle as i64
+            }
+        };
         for m in rx.drain() {
             if m.pci != s.cell_id || m.numerology != slot.numerology.mu {
                 continue;
             }
             let at = SlotPoint::new(slot.numerology, m.sfn, m.slot).index();
+            let lead = ahead(now, at);
+            self.schedule_timing.record(lead, delay);
+            if lead < -i64::from(delay) {
+                continue;
+            }
             self.schedule.entry(at).or_default().push(m);
         }
-        let messages = self.schedule.remove(&now).unwrap_or_default();
-        // Keep the slots ahead, within half an SFN cycle.
-        self.schedule
-            .retain(|&k, _| (k + cycle - now) % cycle < cycle / 2);
+        if self.schedule_timing.messages > 0 && now.is_multiple_of(4000) {
+            log::info!("downlink schedule: {}", self.schedule_timing.summary());
+        }
+        // The delay line: the slot read `delay` slots ago is tapped now, with
+        // every message that has come for it since.
+        self.schedule_delay.push_back((slot, samples.clone(), tap));
+        if self.schedule_delay.len() <= delay as usize {
+            return;
+        }
+        let Some((slot, samples, tap)) = self.schedule_delay.pop_front() else {
+            return;
+        };
+        let messages = self.schedule.remove(&slot.index()).unwrap_or_default();
+        // Keep the slots after the tapped one, within half an SFN cycle.
+        self.schedule.retain(|&k, _| ahead(slot.index(), k) > 0);
         if messages.is_empty() || !s.phase.state().configured() {
             return;
         }
         self.stats.schedule_slots += 1;
         let cmd = WorkerCmd::Schedule {
             slot,
-            samples: samples.clone(),
+            samples,
             tap,
             messages,
         };

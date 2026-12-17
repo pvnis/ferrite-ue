@@ -217,6 +217,11 @@ pub struct Cli {
     /// default 20).
     #[arg(long)]
     pub sense_trs_period: Option<u32>,
+    /// Sensing tap with `--dl-schedule`: slots the received samples wait for
+    /// their schedule message, so that a message this late is still used
+    /// (default 8: 4 ms at 30 kHz).
+    #[arg(long)]
+    pub dl_schedule_delay_slots: Option<u32>,
     /// Log level (error/warn/info/debug/trace).
     #[arg(long)]
     pub log: Option<String>,
@@ -490,6 +495,7 @@ fn sense_tap(cli: &Cli) -> Result<Option<ferrite_l1::sense_tap::SenseTapParams>,
         cpi_occasions: cli.sense_cpi_occasions.unwrap_or(16),
         dl_schedule: cli.dl_schedule.clone(),
         trs_period_slots: cli.sense_trs_period.unwrap_or(20),
+        dl_schedule_delay_slots: cli.dl_schedule_delay_slots.unwrap_or(8),
     }))
 }
 
