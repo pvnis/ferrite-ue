@@ -1305,6 +1305,14 @@ impl<'a> Engine<'a> {
                 d as i64 - cycle as i64
             }
         };
+        // Before SIB1 nothing is tapped: the messages that came during the
+        // cell search are dropped uncounted.
+        if !s.phase.state().configured() {
+            rx.drain().for_each(drop);
+            self.schedule.clear();
+            self.schedule_delay.clear();
+            return;
+        }
         for m in rx.drain() {
             if m.pci != s.cell_id || m.numerology != slot.numerology.mu {
                 continue;
@@ -1332,7 +1340,7 @@ impl<'a> Engine<'a> {
         let messages = self.schedule.remove(&slot.index()).unwrap_or_default();
         // Keep the slots after the tapped one, within half an SFN cycle.
         self.schedule.retain(|&k, _| ahead(slot.index(), k) > 0);
-        if messages.is_empty() || !s.phase.state().configured() {
+        if messages.is_empty() {
             return;
         }
         self.stats.schedule_slots += 1;
