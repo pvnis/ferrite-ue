@@ -139,6 +139,14 @@ enum WorkerCmd {
         /// The loop state the slot was read with, for the sensing tap.
         tap: TapLoopState,
     },
+    /// One slot of samples per receive antenna and the DU's schedule of it,
+    /// for the sensing tap of a listener ([`crate::sense_schedule`]).
+    Schedule {
+        slot: SlotPoint,
+        samples: Arc<Vec<Vec<Iq>>>,
+        tap: TapLoopState,
+        messages: Vec<crate::dl_schedule::Message>,
+    },
     Reconfigure(Box<WorkerConfig>),
     Stop,
 }
@@ -331,6 +339,10 @@ pub struct Engine<'a> {
     prev: Vec<Vec<Iq>>,
     prev_start: i64,
     pending_dl: BTreeMap<u64, Vec<DlGrant>>,
+    /// The DU's downlink schedule side channel, with `SenseTapParams::dl_schedule`.
+    schedule_rx: Option<crate::dl_schedule::ScheduleReceiver>,
+    /// Schedule messages by slot index, kept until their slot's samples arrive.
+    schedule: BTreeMap<u64, Vec<crate::dl_schedule::Message>>,
     pending_prach: Vec<(SlotPoint, PrachOccasion, u8)>,
     /// PDSCH jobs handed to the worker whose RX_Data has not come back yet.
     outstanding_jobs: usize,
@@ -356,6 +368,8 @@ pub struct EngineStats {
     pub timing_realignments: u64,
     /// Out-of-sync indications sent to RRC.
     pub out_of_sync: u64,
+    /// Slots tapped from the DU's downlink schedule.
+    pub schedule_slots: u64,
 }
 
 /// Run the engine to completion (returns when stopped or the radio fails).
@@ -465,6 +479,15 @@ pub fn run(
                             Some(w) => w.reconfigure(*c),
                             None => worker = Some(PdschWorker::new(*c)),
                         },
+                        WorkerCmd::Schedule { slot, samples, tap, messages } => {
+                            if let (Some(w), Some(t)) = (worker.as_ref(), sense_tap.as_mut()) {
+                                let grids: Vec<Vec<Vec<Iq>>> =
+                                    samples.iter().filter_map(|s| w.demod(slot, s)).collect();
+                                if grids.len() == samples.len() {
+                                    t.on_schedule(&w.cfg.geom, slot, &messages, &grids, &tap);
+                                }
+                            }
+                        }
                         WorkerCmd::Measure { slot, samples, tap } => {
                             if let Some(w) = worker.as_ref() {
                                 let grids: Vec<Vec<Vec<Iq>>> =
@@ -537,6 +560,17 @@ pub fn run(
             })
             .map_err(Error::Io)?;
     }
+    let schedule_rx = match params
+        .sense_tap
+        .as_ref()
+        .and_then(|t| t.dl_schedule.as_deref())
+    {
+        Some(endpoint) => {
+            log::info!("downlink schedule: subscribing to {endpoint}");
+            Some(crate::dl_schedule::ScheduleReceiver::connect(endpoint)?)
+        }
+        None => None,
+    };
     let mut eng = Engine {
         params,
         agc: None,
@@ -551,6 +585,8 @@ pub fn run(
         prev: Vec::new(),
         prev_start: 0,
         pending_dl: BTreeMap::new(),
+        schedule_rx,
+        schedule: BTreeMap::new(),
         pending_prach: Vec::new(),
         outstanding_jobs: 0,
         tx_enabled: false,
@@ -1204,6 +1240,9 @@ impl<'a> Engine<'a> {
             self.pending_dl
                 .retain(|&k, _| k as i64 >= slot.index() as i64);
 
+            // --- The DU's schedule of this slot, for the sensing tap.
+            self.tap_schedule(s, slot, &arc_samples, tap);
+
             // --- Worker results.
             while let Ok(m) = self.wk_res.try_recv() {
                 self.worker_out(s, m, &mut outbox);
@@ -1221,6 +1260,49 @@ impl<'a> Engine<'a> {
 
             slot = slot.add(1);
             let _ = numerology;
+        }
+    }
+
+    /// Take the DU's schedule messages received so far, keep those of this
+    /// cell, and hand the slot and its messages to the worker's sensing tap.
+    /// The DU publishes a few slots ahead of the air; a message for a slot
+    /// already gone is dropped. Nothing is tapped before SIB1, whose carrier
+    /// places CRB 0.
+    fn tap_schedule(
+        &mut self,
+        s: &Synced,
+        slot: SlotPoint,
+        samples: &Arc<Vec<Vec<Iq>>>,
+        tap: TapLoopState,
+    ) {
+        let Some(rx) = self.schedule_rx.as_ref() else {
+            return;
+        };
+        let cycle = 1024 * u64::from(slot.slots_per_frame());
+        let now = slot.index();
+        for m in rx.drain() {
+            if m.pci != s.cell_id || m.numerology != slot.numerology.mu {
+                continue;
+            }
+            let at = SlotPoint::new(slot.numerology, m.sfn, m.slot).index();
+            self.schedule.entry(at).or_default().push(m);
+        }
+        let messages = self.schedule.remove(&now).unwrap_or_default();
+        // Keep the slots ahead, within half an SFN cycle.
+        self.schedule
+            .retain(|&k, _| (k + cycle - now) % cycle < cycle / 2);
+        if messages.is_empty() || !s.phase.state().configured() {
+            return;
+        }
+        self.stats.schedule_slots += 1;
+        let cmd = WorkerCmd::Schedule {
+            slot,
+            samples: samples.clone(),
+            tap,
+            messages,
+        };
+        if self.wk_cmd.try_send(cmd).is_err() {
+            log::warn!("PDSCH worker queue full: schedule of slot {slot} not tapped");
         }
     }
 

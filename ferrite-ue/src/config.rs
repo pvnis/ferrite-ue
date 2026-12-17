@@ -202,6 +202,21 @@ pub struct Cli {
     /// O-DU's `sensing_listener.cpi_occasions`, default 16).
     #[arg(long)]
     pub sense_cpi_occasions: Option<u32>,
+    /// Passive listener: synchronise to the cell and read its system
+    /// information, but never attach (no random access, no uplink). With
+    /// `--dl-schedule` the sensing tap takes every reference signal of the
+    /// cell from the DU's schedule, the DM-RS of every UE included.
+    #[arg(long)]
+    pub passive: bool,
+    /// Sensing tap: the DU's downlink schedule side channel (ZMQ PUB endpoint,
+    /// OCUDU `sensing_listener.dl_schedule_address`, e.g. `tcp://127.0.0.1:27011`).
+    #[arg(long)]
+    pub dl_schedule: Option<String>,
+    /// Sensing tap with `--dl-schedule`: the TRS period in slots, for the
+    /// records' occasion and CPI indices (the cell's TRS `periodicityAndOffset`;
+    /// default 20).
+    #[arg(long)]
+    pub sense_trs_period: Option<u32>,
     /// Log level (error/warn/info/debug/trace).
     #[arg(long)]
     pub log: Option<String>,
@@ -298,6 +313,8 @@ pub struct UeConfig {
     pub pcap_mac_udp: bool,
     /// Sensing tap; `None` without `--sense-shm`, `--sense-zmq` or `--sense-record`.
     pub sense_tap: Option<ferrite_l1::sense_tap::SenseTapParams>,
+    /// Never attach: a passive listener (`--passive`).
+    pub passive: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -432,6 +449,7 @@ impl UeConfig {
             pcap: cli.pcap.clone().or(file.pcap.clone()),
             pcap_mac_udp: cli.pcap_mac_udp,
             sense_tap: sense_tap(&cli)?,
+            passive: cli.passive,
             log: pick!(log, "info".into()),
         })
     }
@@ -440,7 +458,16 @@ impl UeConfig {
 /// The sensing tap's parameters, when an output is given.
 fn sense_tap(cli: &Cli) -> Result<Option<ferrite_l1::sense_tap::SenseTapParams>, String> {
     if cli.sense_shm.is_none() && cli.sense_zmq.is_none() && cli.sense_record.is_none() {
+        if cli.dl_schedule.is_some() {
+            return Err(
+                "--dl-schedule feeds the sensing tap: give --sense-shm, --sense-zmq or --sense-record"
+                    .into(),
+            );
+        }
         return Ok(None);
+    }
+    if cli.sense_trs_period == Some(0) {
+        return Err("--sense-trs-period must be at least one slot".into());
     }
     let position_m = match cli.sense_position.as_deref() {
         None => None,
@@ -461,6 +488,8 @@ fn sense_tap(cli: &Cli) -> Result<Option<ferrite_l1::sense_tap::SenseTapParams>,
         receiver: cli.sense_receiver.unwrap_or(16),
         position_m,
         cpi_occasions: cli.sense_cpi_occasions.unwrap_or(16),
+        dl_schedule: cli.dl_schedule.clone(),
+        trs_period_slots: cli.sense_trs_period.unwrap_or(20),
     }))
 }
 

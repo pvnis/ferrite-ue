@@ -204,6 +204,38 @@ impl ZmqPublisher {
     }
 }
 
+/// Message subscriber: connects a `SUB` socket that takes every message of
+/// the publisher. The passive listener receives the DU's downlink schedule
+/// with it.
+pub struct ZmqSubscriber {
+    socket: ::zmq::Socket,
+    _ctx: ::zmq::Context,
+}
+
+impl ZmqSubscriber {
+    /// Connect to `endpoint` (e.g. `tcp://127.0.0.1:27011`); a receive waits
+    /// at most a second.
+    pub fn connect(endpoint: &str) -> Result<Self> {
+        let ctx = ::zmq::Context::new();
+        let socket = ctx.socket(::zmq::SUB).map_err(zerr)?;
+        socket.set_linger(0).map_err(zerr)?;
+        socket.set_rcvhwm(16384).map_err(zerr)?;
+        socket.set_rcvtimeo(1000).map_err(zerr)?;
+        socket.set_subscribe(b"").map_err(zerr)?;
+        socket.connect(endpoint).map_err(zerr)?;
+        Ok(Self { socket, _ctx: ctx })
+    }
+
+    /// The next message, or `None` when none came within the timeout.
+    pub fn recv(&self) -> Result<Option<Vec<u8>>> {
+        match self.socket.recv_bytes(0) {
+            Ok(m) => Ok(Some(m)),
+            Err(::zmq::Error::EAGAIN) => Ok(None),
+            Err(e) => Err(zerr(e)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

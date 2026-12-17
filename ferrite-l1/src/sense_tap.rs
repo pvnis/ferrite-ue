@@ -35,16 +35,16 @@ const VERSION: u16 = 4;
 /// Header length of version 4.
 const HEADER_LEN: usize = 128;
 /// Sequence type of the CSI-RS in the record's `sequence` word.
-const SEQUENCE_CSI_RS: u32 = 2;
+pub(crate) const SEQUENCE_CSI_RS: u32 = 2;
 /// Sequence type of a record of channel estimates: the receiver has divided
 /// out the RS (a multi-port CSI-RS despread per port), so the sensor's RS is 1.
-const SEQUENCE_CHANNEL: u32 = 4;
+pub(crate) const SEQUENCE_CHANNEL: u32 = 4;
 /// Comb of a despread density-1 CSI-RS port: one value per RB.
-const COMB_PER_RB: u16 = 12;
+pub(crate) const COMB_PER_RB: u16 = 12;
 /// Transmit beam of a record that names none (the illuminator's default).
-const DEFAULT_BEAM: u16 = 0xFFFF;
+pub(crate) const DEFAULT_BEAM: u16 = 0xFFFF;
 /// TRS comb: one RE every fourth subcarrier.
-const COMB: u16 = 4;
+pub(crate) const COMB: u16 = 4;
 /// UE block flags: timing, CFO, gain and position present; samples corrected.
 const FLAG_TIMING: u32 = 1 << 0;
 const FLAG_CFO: u32 = 1 << 1;
@@ -81,6 +81,13 @@ pub struct SenseTapParams {
     /// TRS occasions per CPI, for the records' CPI index (the O-DU's
     /// `sensing_listener.cpi_occasions`).
     pub cpi_occasions: u32,
+    /// The DU's downlink schedule side channel ([`crate::dl_schedule`]): with
+    /// it, the tap takes every reference signal from the schedule
+    /// ([`crate::sense_schedule`]) instead of from the UE's own configuration.
+    pub dl_schedule: Option<String>,
+    /// TRS period in slots, for the occasion index of the records taken from
+    /// the schedule (which names a TRS slot, not its period).
+    pub trs_period_slots: u32,
 }
 
 /// The UE's loop state when a slot was read: what was applied to its samples.
@@ -210,6 +217,32 @@ impl SenseTap {
         })
     }
 
+    /// Tap every reference signal the DU's schedule names in `slot`
+    /// ([`crate::sense_schedule`]). A full queue drops the records.
+    pub(crate) fn on_schedule(
+        &mut self,
+        geom: &crate::cell::CellGeometry,
+        slot: SlotPoint,
+        messages: &[crate::dl_schedule::Message],
+        grids_all: &[Vec<Vec<Iq>>],
+        state: &TapLoopState,
+    ) {
+        let ctx = crate::sense_schedule::SlotContext {
+            params: &self.params,
+            geom,
+            slot,
+            slot_abs: self.clock.unwrap(slot),
+            trs_period: self.params.trs_period_slots,
+            state,
+            grids: grids_all,
+        };
+        for rec in crate::sense_schedule::schedule_records(&ctx, messages) {
+            if self.queue.try_send(rec).is_err() {
+                log::debug!("sensing tap: queue full, record of slot {slot} dropped");
+            }
+        }
+    }
+
     /// Tap the TRS symbols of `slot` from its demodulated grids
     /// (`grids_all[antenna][symbol][bin]`). A full queue drops the records.
     pub(crate) fn on_slot(
@@ -258,7 +291,7 @@ fn send(_p: &Publisher, _rec: &[u8]) -> Result<bool> {
 /// The sensing site's illuminator of a transmission point (TRS resource set
 /// order, `PhyConfig::assign_transmission_points`); `None` for a resource whose
 /// point is unknown, whose records are left out.
-fn illuminator_of(params: &SenseTapParams, tp: Option<u8>) -> Option<u8> {
+pub(crate) fn illuminator_of(params: &SenseTapParams, tp: Option<u8>) -> Option<u8> {
     let k = tp?;
     Some(
         params
@@ -316,6 +349,7 @@ pub(crate) fn tap_records(
                 comb: COMB,
                 sequence: SEQUENCE_CSI_RS,
                 nof_tx_ports: 0,
+                tx_beam: DEFAULT_BEAM,
                 sfn: slot.sfn,
                 slot: slot.slot,
                 symbol: m.symbol as u8,
@@ -380,6 +414,7 @@ pub(crate) fn tap_records(
                 comb: COMB_PER_RB,
                 sequence: SEQUENCE_CHANNEL,
                 nof_tx_ports: ports as u16,
+                tx_beam: DEFAULT_BEAM,
                 sfn: slot.sfn,
                 slot: slot.slot,
                 symbol: m.symbol as u8,
@@ -407,37 +442,39 @@ pub(crate) fn tap_records(
 
 /// Start of `slot` in the slot clock of the records, nanoseconds: it wraps
 /// with the SFN every 10.24 s, as the DU's tap timestamps do.
-fn slot_start_ns(slot: SlotPoint) -> u64 {
+pub(crate) fn slot_start_ns(slot: SlotPoint) -> u64 {
     slot.index() * (1_000_000 >> slot.numerology.mu)
 }
 
 /// The fields of one record that vary.
-struct Header {
-    rs_id: u16,
-    comb: u16,
-    sequence: u32,
-    nof_tx_ports: u16,
-    sfn: u16,
-    slot: u16,
-    symbol: u8,
-    illuminator: u8,
-    receiver: u8,
-    nof_ant: u8,
-    nof_re: u16,
-    comb_offset: u16,
-    numerology: u16,
-    occasion_index: u32,
-    cpi_index: u32,
-    timestamp_ns: u64,
-    seed: u32,
-    timing_offset_s: f64,
-    cfo_hz: f64,
-    gain_db: Option<f32>,
-    position_m: Option<[f64; 3]>,
+pub(crate) struct Header {
+    pub(crate) rs_id: u16,
+    pub(crate) comb: u16,
+    pub(crate) sequence: u32,
+    pub(crate) nof_tx_ports: u16,
+    /// Transmit beam of the illuminator, [`DEFAULT_BEAM`] when none is known.
+    pub(crate) tx_beam: u16,
+    pub(crate) sfn: u16,
+    pub(crate) slot: u16,
+    pub(crate) symbol: u8,
+    pub(crate) illuminator: u8,
+    pub(crate) receiver: u8,
+    pub(crate) nof_ant: u8,
+    pub(crate) nof_re: u16,
+    pub(crate) comb_offset: u16,
+    pub(crate) numerology: u16,
+    pub(crate) occasion_index: u32,
+    pub(crate) cpi_index: u32,
+    pub(crate) timestamp_ns: u64,
+    pub(crate) seed: u32,
+    pub(crate) timing_offset_s: f64,
+    pub(crate) cfo_hz: f64,
+    pub(crate) gain_db: Option<f32>,
+    pub(crate) position_m: Option<[f64; 3]>,
 }
 
 /// One version 4 record: the header, then the samples.
-fn encode(h: &Header, samples: &[Iq]) -> Vec<u8> {
+pub(crate) fn encode(h: &Header, samples: &[Iq]) -> Vec<u8> {
     let mut b = Vec::with_capacity(HEADER_LEN + 8 * samples.len());
     b.extend_from_slice(&MAGIC);
     b.extend_from_slice(&VERSION.to_le_bytes());
@@ -455,7 +492,7 @@ fn encode(h: &Header, samples: &[Iq]) -> Vec<u8> {
     b.extend_from_slice(&h.seed.to_le_bytes());
     b.extend_from_slice(&h.sequence.to_le_bytes());
     // Version 3: transmit beam, transmit ports (unknown), reserved.
-    b.extend_from_slice(&DEFAULT_BEAM.to_le_bytes());
+    b.extend_from_slice(&h.tx_beam.to_le_bytes());
     b.extend_from_slice(&h.nof_tx_ports.to_le_bytes());
     b.extend_from_slice(&0u32.to_le_bytes());
     // Version 4: the UE block.
@@ -495,6 +532,7 @@ mod tests {
             comb: COMB,
             sequence: SEQUENCE_CSI_RS,
             nof_tx_ports: 0,
+            tx_beam: DEFAULT_BEAM,
             sfn: 1023,
             slot: 3,
             symbol: 8,

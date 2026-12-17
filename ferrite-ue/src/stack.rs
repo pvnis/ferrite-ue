@@ -443,7 +443,9 @@ impl Stack {
                 self.events
                     .push_back(StackEvent::CellConfigured { plmn, tac });
                 // Start registration: NAS → RRC connection request.
-                if *self.conn.state() == ConnPhase::NotStarted {
+                if self.cfg.passive {
+                    log::info!("passive listener: the UE does not attach");
+                } else if *self.conn.state() == ConnPhase::NotStarted {
                     self.start_connection(now);
                 }
             }
