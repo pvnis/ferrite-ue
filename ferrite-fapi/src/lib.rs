@@ -135,6 +135,18 @@ pub struct UlGrant {
     /// Transform precoding (DFT-s-OFDM) with its DM-RS parameters; `None` =
     /// CP-OFDM.
     pub transform_precoding: Option<TransformPrecoding>,
+    /// Codebook precoding over several antenna ports (DCI 0_1 with
+    /// `txConfig = codebook` and a multi-port SRS); `None` = one port.
+    pub precoding: Option<PuschPrecoding>,
+}
+
+/// Codebook-based PUSCH precoding (TS 38.211 §6.3.1.5, TS 38.214 §6.1.1.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PuschPrecoding {
+    /// Antenna ports (2 or 4): those of the SRS resource the SRI selects.
+    pub ports: u8,
+    /// Transmitted precoding matrix indicator.
+    pub tpmi: u8,
 }
 
 /// Transform-precoded PUSCH parameters (FAPI PUSCH PDU `transformPrecoding`,

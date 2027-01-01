@@ -223,7 +223,7 @@ impl UlBuilder {
         tb: &[u8],
         uci: &UciPayload,
         power_dbm: Option<f32>,
-    ) -> Result<Waveform, String> {
+    ) -> Result<Vec<Waveform>, String> {
         let mapping = if grant.time.mapping_type_a {
             MappingType::TypeA
         } else {
@@ -337,16 +337,59 @@ impl UlBuilder {
             &layout,
         );
         self.scale(&mut w, power_dbm);
-        Ok(Waveform {
-            antenna: 0,
-            start: clock.ul_index(slot),
-            samples: w,
-            tag: if grant.transform_precoding.is_some() {
-                "pusch-tp"
-            } else {
-                "pusch"
-            },
-        })
+        let tag = if grant.transform_precoding.is_some() {
+            "pusch-tp"
+        } else {
+            "pusch"
+        };
+        let start = clock.ul_index(slot);
+        self.precode(grant.precoding, grant.transform_precoding.is_some(), w)
+            .map(|per_antenna| {
+                per_antenna
+                    .into_iter()
+                    .map(|(antenna, samples)| Waveform {
+                        antenna,
+                        start,
+                        samples,
+                        tag,
+                    })
+                    .collect()
+            })
+    }
+
+    /// Spread a single-layer PUSCH (data and DM-RS alike, TS 38.211
+    /// §6.3.1.5 / §6.4.1.1.3) over the antennas with the grant's codebook
+    /// precoder: `(antenna, samples)` for every antenna with a non-zero
+    /// weight. The weights carry the TS 38.213 §7.1.1 power scaling (a
+    /// non-coherent TPMI puts 1/N of the power on one port). Unprecoded on
+    /// antenna 0 without a precoding, or (with a warning) when the grant has
+    /// more ports than there are transmit streams.
+    fn precode(
+        &self,
+        precoding: Option<PuschPrecoding>,
+        transform_precoding: bool,
+        w: Vec<Iq>,
+    ) -> Result<Vec<(usize, Vec<Iq>)>, String> {
+        let Some(p) = precoding else {
+            return Ok(vec![(0, w)]);
+        };
+        if usize::from(p.ports) > self.tx_antennas {
+            log::warn!(
+                "PUSCH precoded over {} ports with {} transmit stream(s): sent unprecoded",
+                p.ports,
+                self.tx_antennas
+            );
+            return Ok(vec![(0, w)]);
+        }
+        let weights =
+            ferrite_phy::pusch::codebook_precoder_rank1(p.ports, p.tpmi, transform_precoding)
+                .ok_or_else(|| format!("unsupported TPMI {} for {} ports", p.tpmi, p.ports))?;
+        Ok(weights
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.norm_sqr() > 0.0)
+            .map(|(a, g)| (a, w.iter().map(|s| s * g).collect()))
+            .collect())
     }
 
     /// Resolve a PUCCH resource reference to a concrete resource.
@@ -732,6 +775,54 @@ mod tests {
         let ratio = energy(&one[0].samples) / total;
         assert!((ratio - 1.0).abs() < 0.05, "summed / split energy {ratio}");
         assert!(b.srs(&clock, slot, 7, None).is_err());
+    }
+
+    /// Codebook PUSCH: a non-coherent TPMI sends the layer on its one port at
+    /// 1/N of the power; a coherent one on every port, 1/N each; without a
+    /// precoding, or with fewer streams than ports, unprecoded on antenna 0.
+    #[test]
+    fn pusch_codebook_precoding() {
+        use ferrite_common::{DuplexMode, Numerology};
+        let nm = Numerology::KHZ30;
+        let cfg = PhyConfig::initial(DuplexMode::Tdd, nm, nm, 1, 24, 2, 2, 0, 0);
+        let geom = CellGeometry::new(30.72e6, 3.5e9, &cfg);
+        let b4 = UlBuilder::new(geom.clone(), cfg.clone(), 3.5e9, 1).with_tx_antennas(4);
+        let w: Vec<Iq> = (0..64)
+            .map(|i| Iq::from_polar(0.3, 0.1 * i as f32))
+            .collect();
+        let energy = |v: &[Iq]| v.iter().map(|x| x.norm_sqr()).sum::<f32>();
+        let e0 = energy(&w);
+        let p = |ports, tpmi| Some(PuschPrecoding { ports, tpmi });
+        let out = b4.precode(p(4, 2), false, w.clone()).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, 2);
+        assert!((energy(&out[0].1) / e0 - 0.25).abs() < 1e-5);
+        // TPMI 18 = ½[1 j −1 −j]: every port, the phase on port 1 turned by 90°.
+        let out = b4.precode(p(4, 18), false, w.clone()).unwrap();
+        assert_eq!(
+            out.iter().map(|(a, _)| *a).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3]
+        );
+        assert!(out
+            .iter()
+            .all(|(_, s)| (energy(s) / e0 - 0.25).abs() < 1e-5));
+        let rot = out[1].1[5] / out[0].1[5];
+        assert!((rot - Iq::new(0.0, 1.0)).norm() < 1e-5, "{rot}");
+        // Two ports of four streams: TPMI 1 = [0 1]/√2.
+        let out = b4.precode(p(2, 1), false, w.clone()).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, 1);
+        assert!((energy(&out[0].1) / e0 - 0.5).abs() < 1e-5);
+        assert!(b4.precode(p(4, 28), false, w.clone()).is_err());
+        assert!(b4.precode(p(4, 12), true, w.clone()).is_err());
+        // Unprecoded.
+        let out = b4.precode(None, false, w.clone()).unwrap();
+        assert_eq!((out.len(), out[0].0), (1, 0));
+        assert!((energy(&out[0].1) - e0).abs() < 1e-5);
+        let b1 = UlBuilder::new(geom, cfg, 3.5e9, 1);
+        let out = b1.precode(p(4, 2), false, w).unwrap();
+        assert_eq!((out.len(), out[0].0), (1, 0));
+        assert!((energy(&out[0].1) - e0).abs() < 1e-5);
     }
 
     /// TS 38.321 Table 7.3-1 spot checks.

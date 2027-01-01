@@ -252,6 +252,7 @@ fn attach_flow() {
         dmrs_add_pos: 2,
         freq_hopping: false,
         transform_precoding: None,
+        precoding: None,
     };
     let out = step(
         &mut mac,
@@ -407,6 +408,7 @@ fn attach_flow() {
         dmrs_add_pos: 1,
         freq_hopping: false,
         transform_precoding: None,
+        precoding: None,
     };
     step(
         &mut mac,

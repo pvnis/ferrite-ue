@@ -172,11 +172,19 @@ transport (see `ARCHITECTURE.md`, radio backend section).
       `--rx` takes one ZMQ endpoint per transmit antenna (the gNB's
       `rx_port0..N`), each SRS port goes out on its own stream, everything
       else on the first; with one endpoint the ports are summed onto it.
-      Not exercised on the air yet: OCUDU configures multi-port SRS only
-      with codebook-based PUSCH (the SRS port count = the PUSCH antenna
-      ports, from `maxNumberSRS-Ports-PerResource`), so it needs the
-      capability, the DCI 0_1 precoding field (TPMI) and precoded
-      multi-port PUSCH first; a twin with several UE transmit streams too.
+- [x] 2027-01-01 Rank-1 codebook PUSCH over 2 / 4 ports: the capability
+      advertises `maxNumberSRS-Ports-PerResource` = the uplink streams
+      (`--rx` endpoints; byte-identical to OCUDU's packer, which reads it
+      back as `nof_srs_tx_ports`); RRC reads `txConfig` / `maxRank` /
+      `codebookSubset` and the codebook SRS set's ports; DCI 0_1 sizes and
+      decodes the precoding field (with maxRank 1 it is the TPMI); the PUSCH
+      (data and DM-RS) goes out on each antenna with its TS 38.211 Table
+      6.3.1.5-1 / -3 weight, which carries the TS 38.213 §7.1.1 power
+      scaling. Not yet on the air: needs a gNB with as many `rx_port`s (lab)
+      or UE transmit arrays in the ISAC twin (its Sionna channel treats a UE
+      as one antenna). Open: maxRank > 1 (multi-layer PUSCH), the
+      transform-precoded four-port coherent TPMIs (Table 6.3.1.5-2, 12–27),
+      non-codebook PUSCH.
 - [x] 2026-11-13 PUCCH format 3 (DFT-s-OFDM data symbols, low-PAPR DM-RS on
       the Table 6.4.1.3.3.2-1 symbols, additional-DM-RS and π/2-BPSK options,
       RM(32,O) payloads of 3–11 bits): T2 runs OCUDU's `f1_and_f3` layout

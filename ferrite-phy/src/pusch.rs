@@ -622,6 +622,50 @@ pub fn pusch_e_len(alloc: &PuschAlloc) -> usize {
     data_syms * alloc.n_rb * 12 * alloc.qm
 }
 
+/// Single-layer codebook precoder `W` (one weight per antenna port) for
+/// `ports` = 2 or 4 and `tpmi` (TS 38.211 §6.3.1.5): Table 6.3.1.5-1 for two
+/// ports, Table 6.3.1.5-3 for four without transform precoding. With
+/// transform precoding the four-port table (6.3.1.5-2) is only taken for its
+/// non- and partially-coherent rows (TPMI 0–11), the ones it shares with
+/// 6.3.1.5-3. `None` for anything else.
+pub fn codebook_precoder_rank1(
+    ports: u8,
+    tpmi: u8,
+    transform_precoding: bool,
+) -> Option<Vec<Complex32>> {
+    let c = Complex32::new;
+    let (one, j) = (c(1.0, 0.0), c(0.0, 1.0));
+    let zero = c(0.0, 0.0);
+    // j^k for k in 0..4: 1, j, −1, −j.
+    let jk = |k: u8| [one, j, -one, -j][usize::from(k % 4)];
+    let w: Vec<Complex32> = match (ports, tpmi) {
+        (2, 0) => vec![one, zero],
+        (2, 1) => vec![zero, one],
+        (2, 2..=5) => vec![one, jk([0, 2, 1, 3][usize::from(tpmi - 2)])],
+        (4, 0..=3) => (0..4u8)
+            .map(|a| if a == tpmi { one } else { zero })
+            .collect(),
+        // [1 0 x 0] (4..7) and [0 1 0 x] (8..11), x = 1, −1, j, −j.
+        (4, 4..=11) => {
+            let x = jk([0, 2, 1, 3][usize::from((tpmi - 4) % 4)]);
+            if tpmi < 8 {
+                vec![one, zero, x, zero]
+            } else {
+                vec![zero, one, zero, x]
+            }
+        }
+        // [1 a b a·b], a = j^⌊m/4⌋, b = j^(m mod 4), m = TPMI − 12.
+        (4, 12..=27) if !transform_precoding => {
+            let m = tpmi - 12;
+            let (a, b) = (jk(m / 4), jk(m % 4));
+            vec![one, a, b, a * b]
+        }
+        _ => return None,
+    };
+    let norm = 1.0 / (f32::from(ports)).sqrt();
+    Some(w.into_iter().map(|x| x * norm).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -921,5 +965,55 @@ mod tests {
                 .collect();
             assert_eq!(out_bytes, tb_bytes, "qm {qm}");
         }
+    }
+
+    /// Spot checks against TS 38.211 Tables 6.3.1.5-1 / -3, unit total
+    /// power, and the TPMIs outside the tables.
+    #[test]
+    fn rank1_codebook_precoders() {
+        let c = Complex32::new;
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        let w = |p, t| codebook_precoder_rank1(p, t, false).unwrap();
+        assert_eq!(w(2, 0), vec![c(h, 0.0), c(0.0, 0.0)]);
+        assert_eq!(w(2, 1), vec![c(0.0, 0.0), c(h, 0.0)]);
+        assert_eq!(w(2, 3), vec![c(h, 0.0), c(-h, 0.0)]);
+        assert_eq!(w(2, 4), vec![c(h, 0.0), c(0.0, h)]);
+        assert_eq!(w(2, 5), vec![c(h, 0.0), c(0.0, -h)]);
+        assert_eq!(
+            w(4, 2),
+            vec![c(0.0, 0.0), c(0.0, 0.0), c(0.5, 0.0), c(0.0, 0.0)]
+        );
+        assert_eq!(
+            w(4, 6),
+            vec![c(0.5, 0.0), c(0.0, 0.0), c(0.0, 0.5), c(0.0, 0.0)]
+        );
+        assert_eq!(
+            w(4, 9),
+            vec![c(0.0, 0.0), c(0.5, 0.0), c(0.0, 0.0), c(-0.5, 0.0)]
+        );
+        // TPMI 17 = ½[1 j j −1], 19 = ½[1 j −j 1], 22 = ½[1 −1 −1 1].
+        assert_eq!(
+            w(4, 17),
+            vec![c(0.5, 0.0), c(0.0, 0.5), c(0.0, 0.5), c(-0.5, 0.0)]
+        );
+        assert_eq!(
+            w(4, 19),
+            vec![c(0.5, 0.0), c(0.0, 0.5), c(0.0, -0.5), c(0.5, 0.0)]
+        );
+        assert_eq!(
+            w(4, 22),
+            vec![c(0.5, 0.0), c(-0.5, 0.0), c(-0.5, 0.0), c(0.5, 0.0)]
+        );
+        // Non-coherent rows put all power on one port at 1/N of the total
+        // (TS 38.213 §7.1.1 scaling); coherent rows keep the total.
+        let power = |v: &[Complex32]| v.iter().map(|x| x.norm_sqr()).sum::<f32>();
+        assert!((power(&w(4, 1)) - 0.25).abs() < 1e-6);
+        assert!((power(&w(4, 20)) - 1.0).abs() < 1e-6);
+        assert!((power(&w(2, 1)) - 0.5).abs() < 1e-6);
+        assert!(codebook_precoder_rank1(2, 6, false).is_none());
+        assert!(codebook_precoder_rank1(4, 28, false).is_none());
+        assert!(codebook_precoder_rank1(4, 12, true).is_none());
+        assert!(codebook_precoder_rank1(4, 11, true).is_some());
+        assert!(codebook_precoder_rank1(1, 0, false).is_none());
     }
 }

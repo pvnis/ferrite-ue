@@ -420,7 +420,7 @@ pub fn run(
                                 }
                                 let built = match &pdu {
                                     UlTtiPdu::Prach { occasion, preamble, power_dbm } => b.prach(&clock, occasion, *preamble, *power_dbm).map(|w| vec![w]),
-                                    UlTtiPdu::Pusch { grant, tb, uci, power_dbm } => b.pusch(&clock, grant, tb, uci, *power_dbm).map(|w| vec![w]),
+                                    UlTtiPdu::Pusch { grant, tb, uci, power_dbm } => b.pusch(&clock, grant, tb, uci, *power_dbm),
                                     UlTtiPdu::Pucch { resource, uci, power_dbm } => b.pucch(&clock, req.slot, *resource, uci, crnti, *power_dbm).map(|w| vec![w]),
                                     UlTtiPdu::Srs { resource_id, power_dbm } => b.srs(&clock, req.slot, *resource_id, *power_dbm),
                                 };
