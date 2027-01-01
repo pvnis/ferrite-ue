@@ -166,6 +166,17 @@ transport (see `ARCHITECTURE.md`, radio backend section).
       shift, C_SRS/B_SRS table, no hopping): OCUDU detects the sounding
       (EPRE +1.5 dB, t_align 0.2 µs, ~55 dB SINR, S20). Aperiodic /
       semi-persistent SRS and frequency/group hopping still missing.
+- [x] 2027-01-01 Multi-port SRS (`nrofSRS-Ports` 2 / 4, TS 38.211
+      §6.4.1.4.2–3: per-port cyclic shift, the half-comb move of ports
+      1001 / 1003, power split 1/N_ap) and per-antenna uplink streams:
+      `--rx` takes one ZMQ endpoint per transmit antenna (the gNB's
+      `rx_port0..N`), each SRS port goes out on its own stream, everything
+      else on the first; with one endpoint the ports are summed onto it.
+      Not exercised on the air yet: OCUDU configures multi-port SRS only
+      with codebook-based PUSCH (the SRS port count = the PUSCH antenna
+      ports, from `maxNumberSRS-Ports-PerResource`), so it needs the
+      capability, the DCI 0_1 precoding field (TPMI) and precoded
+      multi-port PUSCH first; a twin with several UE transmit streams too.
 - [x] 2026-11-13 PUCCH format 3 (DFT-s-OFDM data symbols, low-PAPR DM-RS on
       the Table 6.4.1.3.3.2-1 symbols, additional-DM-RS and π/2-BPSK options,
       RM(32,O) payloads of 3–11 bits): T2 runs OCUDU's `f1_and_f3` layout

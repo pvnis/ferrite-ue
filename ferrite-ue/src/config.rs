@@ -20,7 +20,10 @@ pub struct Cli {
     /// separated (e.g. `tcp://127.0.0.1:2100,tcp://127.0.0.1:2102`).
     #[arg(long)]
     pub tx: Option<String>,
-    /// gNB uplink ZMQ endpoint (the UE serves samples here).
+    /// gNB uplink ZMQ endpoint(s) the UE serves samples on, one per transmit
+    /// antenna, comma separated (the gNB's `rx_port0`, `rx_port1`, …). A
+    /// multi-port SRS sends each port on its own; everything else, and the
+    /// SRS with a single endpoint, goes on the first.
     #[arg(long)]
     pub rx: Option<String>,
     /// SoapySDR device arguments, e.g. `driver=limesuiteng` or `driver=bladerf,serial=…`.
@@ -297,8 +300,9 @@ pub struct UeConfig {
 
 #[derive(Debug, Clone)]
 pub enum RadioConfig {
-    /// One downlink endpoint per receive antenna; one uplink endpoint.
-    Zmq { tx: Vec<String>, rx: String },
+    /// One downlink endpoint per receive antenna; one uplink endpoint per
+    /// transmit antenna (more than one only matters to a multi-port SRS).
+    Zmq { tx: Vec<String>, rx: Vec<String> },
     /// A SoapySDR device: both chains on channel 0.
     Sdr {
         args: String,
@@ -340,7 +344,11 @@ impl UeConfig {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .collect(),
-                rx: pick!(rx, "tcp://127.0.0.1:2101".into()),
+                rx: pick!(rx, "tcp://127.0.0.1:2101".into())
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
             },
             "sdr" => RadioConfig::Sdr {
                 args: pick!(sdr_args, String::new()),

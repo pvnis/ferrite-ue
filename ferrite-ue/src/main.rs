@@ -211,9 +211,17 @@ fn open_radio(
                 ));
             }
             log::info!("DL: {} receive antenna(s) {:?}", chans.len(), tx);
-            let sink = ferrite_radio::zmq::ZmqSink::bind(rx, cfg.fs, block_len)?;
-            let mut ul_sink: Box<dyn ferrite_l1::radio::UlSink + Send> =
-                Box::new(ferrite_l1::radio::ZmqUlSink(sink));
+            let mut ul_sink: Box<dyn ferrite_l1::radio::UlSink + Send> = match rx.as_slice() {
+                [one] => Box::new(ferrite_l1::radio::ZmqUlSink(
+                    ferrite_radio::zmq::ZmqSink::bind(one, cfg.fs, block_len)?,
+                )),
+                _ => {
+                    log::info!("UL: {} transmit antenna(s) {:?}", rx.len(), rx);
+                    Box::new(ferrite_l1::radio::ZmqMultiUlSink(
+                        ferrite_radio::zmq::ZmqMultiSink::bind(rx, cfg.fs, block_len)?,
+                    ))
+                }
+            };
             if let Some(ppm) = cfg.emulate_lo_ppm {
                 log::warn!(
                     "emulating a {ppm} ppm LO error: DL {:+.0} Hz, UL {:+.0} Hz",

@@ -1165,6 +1165,7 @@ pub fn apply_cell_group_bwp(
                     b_srs: r.b_srs,
                     b_hop: r.b_hop,
                     sequence_id: r.sequence_id,
+                    nrof_ports: r.nrof_srs_ports,
                 },
                 period_slots,
                 offset_slots,

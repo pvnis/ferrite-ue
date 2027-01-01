@@ -86,7 +86,7 @@ state beyond the arguments, generalised over `mu ∈ {0,1}` and any `fs`.
 | `pusch` | CP-OFDM and DFT-s-OFDM PUSCH (transform precoding, low-PAPR DM-RS, π/2-BPSK), UCI multiplexing (`uci_pusch_layout`: HARQ-ACK / CSI part 1 counts and RE map as OCUDU's demultiplexer reads them) | 38.211 §6.3.1, 38.212 §6.2.7, §6.3.2.4 |
 | `pucch` | formats 0, 1, 2, 3 | 38.211 §6.3.2 |
 | `prach` | preamble formats 0–3 and A1–C2, waveform at any `fs` | 38.211 §6.3.3 |
-| `srs` | low-PAPR sequences, SRS modulation | 38.211 §6.4.1.4 |
+| `srs` | low-PAPR sequences, SRS modulation (1 / 2 / 4 ports) | 38.211 §6.4.1.4 |
 | `csi` | NZP-CSI-RS sequence, rows 1/2/3/4 RE patterns, SINR / CQI, two- and four-port rank + PMI selection on the Type I single-panel codebook | 38.211 §7.4.1.5, 38.214 §5.2 |
 
 ## 3. Radio transport (ferrite-radio)

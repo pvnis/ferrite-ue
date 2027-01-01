@@ -151,27 +151,137 @@ impl ZmqSink {
         counter: &mut u64,
         mut fill: impl FnMut(u64, &mut [Complex32]),
     ) -> Result<bool> {
+        if !self.recv_request()? {
+            return Ok(false);
+        }
+        let mut block = vec![Complex32::default(); self.block_len];
+        fill(*counter, &mut block);
+        self.send_block(&block)?;
+        *counter += self.block_len as u64;
+        Ok(true)
+    }
+
+    /// Wait up to the receive timeout (100 ms) for the gNB's next request:
+    /// `true` if one arrived, which must then be answered with
+    /// [`send_block`](Self::send_block).
+    pub fn recv_request(&mut self) -> Result<bool> {
         match self.socket.recv_msg(0) {
-            Ok(_) => {
-                let mut block = vec![Complex32::default(); self.block_len];
-                fill(*counter, &mut block);
-                let mut bytes = Vec::with_capacity(self.block_len * 8);
-                for s in &block {
-                    bytes.extend_from_slice(&s.re.to_le_bytes());
-                    bytes.extend_from_slice(&s.im.to_le_bytes());
-                }
-                self.socket.send(&bytes[..], 0).map_err(zerr)?;
-                *counter += self.block_len as u64;
-                Ok(true)
-            }
+            Ok(_) => Ok(true),
             Err(::zmq::Error::EAGAIN) => Ok(false),
             Err(e) => Err(zerr(e)),
         }
     }
 
+    /// Answer the pending request with `block` (interleaved little-endian f32).
+    pub fn send_block(&mut self, block: &[Complex32]) -> Result<()> {
+        let mut bytes = Vec::with_capacity(block.len() * 8);
+        for s in block {
+            bytes.extend_from_slice(&s.re.to_le_bytes());
+            bytes.extend_from_slice(&s.im.to_le_bytes());
+        }
+        self.socket.send(&bytes[..], 0).map_err(zerr)
+    }
+
     /// Uplink block length (samples per served request).
     pub fn block_len(&self) -> usize {
         self.block_len
+    }
+}
+
+/// Uplink transmitter with one REP socket per transmit antenna (the gNB's
+/// `rx_port0`, `rx_port1`, …). The gNB requests every port for each block, so
+/// a block is filled once for all antennas and each socket gets its own
+/// stream.
+pub struct ZmqMultiSink {
+    sinks: Vec<ZmqSink>,
+    /// Sockets whose request for the current block has arrived.
+    requested: Vec<bool>,
+}
+
+/// Receive timeouts (100 ms each) to wait for the other ports' requests once
+/// the first has arrived: a gNB with fewer UL ports never sends them.
+const MULTI_SINK_PATIENCE: u32 = 50;
+
+impl ZmqMultiSink {
+    /// Bind one REP socket per endpoint.
+    pub fn bind(endpoints: &[String], sample_rate: f64, block_len: usize) -> Result<Self> {
+        let sinks = endpoints
+            .iter()
+            .map(|ep| ZmqSink::bind(ep, sample_rate, block_len))
+            .collect::<Result<Vec<_>>>()?;
+        if sinks.is_empty() {
+            return Err(Error::Config(
+                "at least one uplink endpoint is needed".into(),
+            ));
+        }
+        Ok(Self {
+            requested: vec![false; sinks.len()],
+            sinks,
+        })
+    }
+
+    /// Number of transmit antennas (sockets).
+    pub fn antennas(&self) -> usize {
+        self.sinks.len()
+    }
+
+    /// Serve one block on every socket: once the first port's request is in,
+    /// wait for the others (an error if one never comes), call `fill` with
+    /// the counter and one zeroed block per antenna, answer each socket with
+    /// its block and advance the counter. `Ok(false)` if no request came in
+    /// the first port's timeout.
+    pub fn serve_with(
+        &mut self,
+        counter: &mut u64,
+        mut fill: impl FnMut(u64, &mut [Vec<Complex32>]),
+    ) -> Result<bool> {
+        let (Some(first), Some(first_got)) = (self.sinks.first_mut(), self.requested.first_mut())
+        else {
+            return Ok(false);
+        };
+        if !*first_got {
+            if !first.recv_request()? {
+                return Ok(false);
+            }
+            *first_got = true;
+        }
+        let ports = self.sinks.len();
+        let mut waits = 0u32;
+        for (i, (sink, got)) in self
+            .sinks
+            .iter_mut()
+            .zip(self.requested.iter_mut())
+            .enumerate()
+            .skip(1)
+        {
+            while !*got {
+                if sink.recv_request()? {
+                    *got = true;
+                } else {
+                    waits += 1;
+                    if waits >= MULTI_SINK_PATIENCE {
+                        return Err(Error::Radio(format!(
+                            "uplink: no request on port {i} of {ports} for {} ms; does the gNB have that many rx_ports?",
+                            MULTI_SINK_PATIENCE * 100
+                        )));
+                    }
+                }
+            }
+        }
+        let block_len = self.sinks.first().map_or(0, ZmqSink::block_len);
+        let mut blocks = vec![vec![Complex32::default(); block_len]; self.sinks.len()];
+        fill(*counter, &mut blocks);
+        for ((sink, got), block) in self
+            .sinks
+            .iter_mut()
+            .zip(self.requested.iter_mut())
+            .zip(&blocks)
+        {
+            sink.send_block(block)?;
+            *got = false;
+        }
+        *counter += block_len as u64;
+        Ok(true)
     }
 }
 
@@ -262,6 +372,53 @@ mod tests {
         let msg = req.recv_msg(0).unwrap();
         assert_eq!(msg.len(), 32 * 8);
         assert!(msg.iter().all(|&b| b == 0));
+    }
+
+    /// The multi-port sink answers every port's request for a block with that
+    /// port's own samples and the same counter.
+    #[test]
+    fn multi_sink_serves_each_port() {
+        let eps = vec![
+            "tcp://127.0.0.1:29520".to_string(),
+            "tcp://127.0.0.1:29521".to_string(),
+        ];
+        let mut sink = ZmqMultiSink::bind(&eps, 15.36e6, 4).unwrap();
+        assert_eq!(sink.antennas(), 2);
+        let ctx = ::zmq::Context::new();
+        let reqs: Vec<::zmq::Socket> = eps
+            .iter()
+            .map(|ep| {
+                let s = ctx.socket(::zmq::REQ).unwrap();
+                s.set_rcvtimeo(2_000).unwrap();
+                s.connect(ep).unwrap();
+                s
+            })
+            .collect();
+        for round in 0..2u64 {
+            for r in &reqs {
+                r.send(&[0u8][..], 0).unwrap();
+            }
+            let mut counter = round * 4;
+            let mut seen = None;
+            while !sink
+                .serve_with(&mut counter, |c, blocks| {
+                    seen = Some(c);
+                    for (a, b) in blocks.iter_mut().enumerate() {
+                        b[0] = Complex32::new(a as f32 + 1.0, c as f32);
+                    }
+                })
+                .unwrap()
+            {}
+            assert_eq!((seen, counter), (Some(round * 4), round * 4 + 4));
+            for (a, r) in reqs.iter().enumerate() {
+                let msg = r.recv_msg(0).unwrap();
+                assert_eq!(msg.len(), 4 * 8);
+                let re = f32::from_le_bytes([msg[0], msg[1], msg[2], msg[3]]);
+                let im = f32::from_le_bytes([msg[4], msg[5], msg[6], msg[7]]);
+                assert_eq!((re, im), (a as f32 + 1.0, (round * 4) as f32));
+            }
+        }
+        assert!(ZmqMultiSink::bind(&[], 15.36e6, 4).is_err());
     }
 
     /// A subscriber receives the publisher's messages whole.

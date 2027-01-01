@@ -56,6 +56,9 @@ pub struct UlBuilder {
     pub cfg: PhyConfig,
     pub ul_center_hz: f64,
     pub cell_id: u16,
+    /// Transmit antennas (uplink streams); only a multi-port SRS uses more
+    /// than the first.
+    pub tx_antennas: usize,
 }
 
 /// `DELTA_PREAMBLE` (TS 38.321 Table 7.3-1): the format's power offset to the
@@ -120,6 +123,8 @@ pub struct Waveform {
     pub start: i64,
     pub samples: Vec<Iq>,
     pub tag: &'static str,
+    /// Transmit antenna: 0, except for a multi-port SRS's other ports.
+    pub antenna: usize,
 }
 
 impl UlBuilder {
@@ -130,7 +135,14 @@ impl UlBuilder {
             cfg,
             ul_center_hz,
             cell_id,
+            tx_antennas: 1,
         }
+    }
+
+    /// Set the number of transmit antennas (at least one).
+    pub fn with_tx_antennas(mut self, n: usize) -> Self {
+        self.tx_antennas = n.max(1);
+        self
     }
 
     /// Set the waveform's level (see [`scale_waveform`]).
@@ -196,6 +208,7 @@ impl UlBuilder {
         let start = clock.with_n_ta(0).ul_index(subframe_slot)
             + tc_to_samples(occ.start_tc as i64, self.geom.fs);
         Ok(Waveform {
+            antenna: 0,
             start,
             samples: w,
             tag: "prach",
@@ -325,6 +338,7 @@ impl UlBuilder {
         );
         self.scale(&mut w, power_dbm);
         Ok(Waveform {
+            antenna: 0,
             start: clock.ul_index(slot),
             samples: w,
             tag: if grant.transform_precoding.is_some() {
@@ -535,6 +549,7 @@ impl UlBuilder {
         let mut w = w;
         self.scale(&mut w, power_dbm);
         Ok(Waveform {
+            antenna: 0,
             start: clock.ul_index(slot),
             samples: w,
             tag: "pucch",
@@ -548,14 +563,14 @@ impl UlBuilder {
         slot: SlotPoint,
         resource_id: u8,
         power_dbm: Option<f32>,
-    ) -> Result<Waveform, String> {
+    ) -> Result<Vec<Waveform>, String> {
         let r = self
             .cfg
             .srs
             .iter()
             .find(|r| r.id == resource_id)
             .ok_or("unknown SRS resource")?;
-        let mut w = ferrite_phy::srs::srs_modulate_slot(
+        let mut ports = ferrite_phy::srs::srs_modulate_slot(
             &self.ofdm,
             &r.params,
             self.geom.ul.n_rb as usize,
@@ -566,12 +581,54 @@ impl UlBuilder {
             self.geom.fs,
         )
         .ok_or("unsupported SRS configuration")?;
-        self.scale(&mut w, power_dbm);
-        Ok(Waveform {
-            start: clock.ul_index(slot),
-            samples: w,
-            tag: "srs",
-        })
+        if ports.len() > self.tx_antennas {
+            // Fewer streams than ports: every port on the first (all antennas
+            // coupled into one path; the ports stay separable by their
+            // cyclic shifts and combs).
+            let mut sum = vec![Iq::default(); ports.first().map_or(0, Vec::len)];
+            for w in &ports {
+                sum.iter_mut().zip(w).for_each(|(s, x)| *s += x);
+            }
+            ports = vec![sum];
+        }
+        self.scale_ports(&mut ports, power_dbm);
+        let start = clock.ul_index(slot);
+        Ok(ports
+            .into_iter()
+            .enumerate()
+            .map(|(antenna, samples)| Waveform {
+                start,
+                samples,
+                tag: "srs",
+                antenna,
+            })
+            .collect())
+    }
+
+    /// [`scale`](Self::scale) with one gain for every port: set on the
+    /// per-sample power summed over the ports, so the total follows
+    /// `power_dbm` (or its peak the amplitude) and the ports keep their split.
+    fn scale_ports(&self, ports: &mut [Vec<Iq>], power_dbm: Option<f32>) {
+        let len = ports.iter().map(Vec::len).max().unwrap_or(0);
+        let mut total: Vec<Iq> = (0..len)
+            .map(|k| {
+                let e: f32 = ports
+                    .iter()
+                    .filter_map(|w| w.get(k))
+                    .map(|x| x.norm_sqr())
+                    .sum();
+                Iq::new(e.sqrt(), 0.0)
+            })
+            .collect();
+        let g = scale_waveform(
+            &mut total,
+            self.cfg.ul_amplitude,
+            self.cfg.tx_full_scale_dbm,
+            power_dbm,
+        );
+        for w in ports.iter_mut() {
+            w.iter_mut().for_each(|s| *s *= g);
+        }
     }
 }
 
@@ -614,6 +671,67 @@ mod tests {
         let mut w = vec![Iq::new(0.2, 0.0); 10];
         scale_waveform(&mut w, 0.5, Some(10.0), Some(20.0));
         assert!((w[0].re - 1.0).abs() < 1e-6);
+    }
+
+    /// A four-port SRS: one waveform per antenna with four streams, one
+    /// (the ports summed) with a single stream; the calibrated total power is
+    /// the same either way and split evenly across the antennas.
+    #[test]
+    fn multi_port_srs_per_antenna_or_summed() {
+        use ferrite_common::{DuplexMode, Numerology};
+        let nm = Numerology::KHZ30;
+        let mut cfg = PhyConfig::initial(DuplexMode::Tdd, nm, nm, 1, 24, 2, 2, 0, 0);
+        cfg.ul_carrier = crate::config::Carrier {
+            offset_crb: 0,
+            n_rb: 52,
+        };
+        cfg.tx_full_scale_dbm = Some(10.0);
+        cfg.srs = vec![crate::config::SrsResourceConfig {
+            id: 3,
+            params: ferrite_phy::srs::SrsResourceParams {
+                k_tc: 2,
+                comb_offset: 0,
+                cyclic_shift: 5,
+                start_position: 0,
+                nrof_symbols: 1,
+                repetition_factor: 1,
+                freq_domain_position: 0,
+                freq_domain_shift: 0,
+                c_srs: 11,
+                b_srs: 0,
+                b_hop: 0,
+                sequence_id: 9,
+                nrof_ports: 4,
+            },
+            period_slots: 20,
+            offset_slots: 0,
+        }];
+        let geom = CellGeometry::new(30.72e6, 3.5e9, &cfg);
+        let slot = SlotPoint::new(nm, 0, 9);
+        let clock = SampleClock::new(30.72e6, nm, slot, 0);
+        let energy = |w: &[Iq]| w.iter().map(|x| x.norm_sqr()).sum::<f32>();
+        let b = UlBuilder::new(geom.clone(), cfg.clone(), 3.5e9, 1).with_tx_antennas(4);
+        let four = b.srs(&clock, slot, 3, Some(-10.0)).unwrap();
+        assert_eq!(
+            four.iter().map(|w| w.antenna).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3]
+        );
+        assert!(four
+            .iter()
+            .all(|w| w.start == four[0].start && w.tag == "srs"));
+        let per: Vec<f32> = four.iter().map(|w| energy(&w.samples)).collect();
+        let total: f32 = per.iter().sum();
+        assert!(
+            per.iter().all(|e| (e / total - 0.25).abs() < 0.01),
+            "{per:?}"
+        );
+        let one = UlBuilder::new(geom, cfg, 3.5e9, 1)
+            .srs(&clock, slot, 3, Some(-10.0))
+            .unwrap();
+        assert_eq!((one.len(), one[0].antenna), (1, 0));
+        let ratio = energy(&one[0].samples) / total;
+        assert!((ratio - 1.0).abs() < 0.05, "summed / split energy {ratio}");
+        assert!(b.srs(&clock, slot, 7, None).is_err());
     }
 
     /// TS 38.321 Table 7.3-1 spot checks.
