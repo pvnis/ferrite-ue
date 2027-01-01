@@ -141,6 +141,59 @@ pub trait UlSink {
         block: &mut [Iq],
         fill: &mut dyn FnMut(u64, &mut [Iq]),
     ) -> Result<bool>;
+
+    /// Transmit antennas (uplink streams) this sink carries.
+    fn antennas(&self) -> usize {
+        1
+    }
+
+    /// [`serve_block`](Self::serve_block) for every antenna: `fill(counter,
+    /// blocks)` gets one zeroed block per antenna. A single-stream sink
+    /// serves its one block.
+    fn serve_antennas(
+        &mut self,
+        counter: &mut u64,
+        block: &mut [Iq],
+        fill: &mut dyn FnMut(u64, &mut [&mut [Iq]]),
+    ) -> Result<bool> {
+        self.serve_block(counter, block, &mut |c, b| fill(c, &mut [b]))
+    }
+}
+
+/// ZMQ with one socket per transmit antenna (the gNB's `rx_port0..N`).
+#[cfg(feature = "zmq")]
+pub struct ZmqMultiUlSink(pub ferrite_radio::zmq::ZmqMultiSink);
+
+#[cfg(feature = "zmq")]
+impl UlSink for ZmqMultiUlSink {
+    fn serve_block(
+        &mut self,
+        counter: &mut u64,
+        block: &mut [Iq],
+        fill: &mut dyn FnMut(u64, &mut [Iq]),
+    ) -> Result<bool> {
+        self.serve_antennas(counter, block, &mut |c, blocks| {
+            if let Some(b) = blocks.first_mut() {
+                fill(c, b);
+            }
+        })
+    }
+
+    fn antennas(&self) -> usize {
+        self.0.antennas()
+    }
+
+    fn serve_antennas(
+        &mut self,
+        counter: &mut u64,
+        _block: &mut [Iq],
+        fill: &mut dyn FnMut(u64, &mut [&mut [Iq]]),
+    ) -> Result<bool> {
+        self.0.serve_with(counter, |c, blocks| {
+            let mut views: Vec<&mut [Iq]> = blocks.iter_mut().map(Vec::as_mut_slice).collect();
+            fill(c, &mut views);
+        })
+    }
 }
 
 /// ZMQ: the gNB pulls; we answer each request with the next block.
@@ -179,6 +232,25 @@ impl UlSink for MixedUlSink {
         self.inner.serve_block(counter, block, &mut |c, b| {
             fill(c, b);
             ferrite_radio::impair::mix(b, shift, fs, c);
+        })
+    }
+
+    fn antennas(&self) -> usize {
+        self.inner.antennas()
+    }
+
+    fn serve_antennas(
+        &mut self,
+        counter: &mut u64,
+        block: &mut [Iq],
+        fill: &mut dyn FnMut(u64, &mut [&mut [Iq]]),
+    ) -> Result<bool> {
+        let (shift, fs) = (self.shift_hz, self.fs);
+        self.inner.serve_antennas(counter, block, &mut |c, blocks| {
+            fill(c, blocks);
+            for b in blocks.iter_mut() {
+                ferrite_radio::impair::mix(b, shift, fs, c);
+            }
         })
     }
 }
@@ -407,12 +479,14 @@ pub fn serve_uplink(mut server: UlServer, shared: Arc<UlShared>, samples_per_slo
             let table = &shared.table;
             server
                 .sink
-                .serve_block(&mut counter, &mut block, &mut |c, b| {
-                    b.iter_mut().for_each(|s| *s = Iq::default());
+                .serve_antennas(&mut counter, &mut block, &mut |c, blocks| {
+                    for b in blocks.iter_mut() {
+                        b.iter_mut().for_each(|s| *s = Iq::default());
+                    }
                     table
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .fill(c as i64, b);
+                        .fill_antennas(c as i64, blocks);
                 })
         };
         match ok {
@@ -711,6 +785,7 @@ mod tests {
                     let now = shared.served.load(Relaxed);
                     late |= burst_at < now;
                     let wf = ReadyWaveform {
+                        antenna: 0,
                         pos: burst_at,
                         samples: BURST.to_vec(),
                         tag: "test",

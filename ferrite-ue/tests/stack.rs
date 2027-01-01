@@ -49,7 +49,7 @@ fn config() -> UeConfig {
     UeConfig {
         radio: RadioConfig::Zmq {
             tx: vec![String::new()],
-            rx: String::new(),
+            rx: vec![String::new()],
         },
         fs: 15.36e6,
         dl_center_hz: 3.5e9,

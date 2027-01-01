@@ -1,7 +1,7 @@
 //! SRS resource parameters and frequency-domain layout (TS 38.211 §6.4.1.4.3,
 //! Table 6.4.1.4.3-1); the sequence and waveform generation is in `ferrite_phy::srs`.
 
-/// One SRS resource as the PHY needs it (one antenna port).
+/// One SRS resource as the PHY needs it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SrsResourceParams {
     /// `transmissionComb` K_TC: 2 or 4.
@@ -27,6 +27,48 @@ pub struct SrsResourceParams {
     pub b_hop: u8,
     /// `sequenceId` n_ID^SRS (0..1023).
     pub sequence_id: u16,
+    /// `nrofSRS-Ports` N_ap^SRS (1, 2, 4): antenna ports 1000..1000 + N_ap.
+    pub nrof_ports: u8,
+}
+
+impl SrsResourceParams {
+    /// n_SRS^cs,max: 8 for comb 2, 12 for comb 4 (TS 38.211 §6.4.1.4.2).
+    pub fn max_cyclic_shift(&self) -> u8 {
+        if self.k_tc == 4 {
+            12
+        } else {
+            8
+        }
+    }
+
+    /// The number of antenna ports, 1 for an unset or invalid value.
+    pub fn ports(&self) -> usize {
+        match self.nrof_ports {
+            2 => 2,
+            4 => 4,
+            _ => 1,
+        }
+    }
+
+    /// Cyclic shift n_SRS^cs,i of port `1000 + i` (TS 38.211 §6.4.1.4.2):
+    /// `(n_SRS^cs + n_SRS^cs,max·i / N_ap) mod n_SRS^cs,max`.
+    pub fn port_cyclic_shift(&self, i: usize) -> u8 {
+        let max = usize::from(self.max_cyclic_shift());
+        ((usize::from(self.cyclic_shift) + max * i / self.ports()) % max) as u8
+    }
+
+    /// Comb offset k_TC^(p_i) of port `1000 + i` (TS 38.211 §6.4.1.4.3): with
+    /// four ports and n_SRS^cs in the upper half of its range, ports 1001 and
+    /// 1003 move half a comb (their cyclic shifts would otherwise leave too
+    /// little delay separation); every other port keeps k̄_TC.
+    pub fn port_comb_offset(&self, i: usize) -> u8 {
+        let upper = self.cyclic_shift >= self.max_cyclic_shift() / 2;
+        if self.ports() == 4 && i % 2 == 1 && upper {
+            (self.comb_offset + self.k_tc / 2) % self.k_tc.max(1)
+        } else {
+            self.comb_offset
+        }
+    }
 }
 
 /// TS 38.211 Table 6.4.1.4.3-1: `(m_SRS,b, N_b)` for b = 0..3 by `C_SRS`.
@@ -102,10 +144,20 @@ pub fn srs_bandwidth(c_srs: u8, b: u8) -> (u16, u8) {
     BW_TABLE[(c_srs & 63) as usize][(b & 3) as usize]
 }
 
-/// Frequency-domain layout of an SRS resource (no frequency hopping):
-/// the sequence length `m_sc` and the first subcarrier `k0` (relative to
-/// CRB 0 of the UL carrier, with the SRS occupying `k0 + K_TC·k`).
+/// Frequency-domain layout of port 1000 of an SRS resource (no frequency
+/// hopping): the sequence length `m_sc` and the first subcarrier `k0`
+/// (relative to CRB 0 of the UL carrier, with the SRS occupying `k0 + K_TC·k`).
 pub fn srs_layout(p: &SrsResourceParams) -> Option<(usize, usize)> {
+    srs_port_layout(p, 0)
+}
+
+/// [`srs_layout`] of port `1000 + i`, whose comb offset may differ
+/// ([`SrsResourceParams::port_comb_offset`]).
+pub fn srs_port_layout(p: &SrsResourceParams, i: usize) -> Option<(usize, usize)> {
+    let p = &SrsResourceParams {
+        comb_offset: p.port_comb_offset(i),
+        ..*p
+    };
     let b = p.b_srs;
     let (m_srs_b, _) = srs_bandwidth(p.c_srs, b);
     let m_sc = (m_srs_b as usize * 12) / p.k_tc as usize;

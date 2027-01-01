@@ -368,6 +368,10 @@ pub fn run(
     events: crossbeam_channel::Sender<EngineEvent>,
 ) -> Result<EngineStats> {
     let shared = UlShared::new(ul.start_index);
+    let tx_antennas = ul.sink.antennas();
+    if tx_antennas > 1 {
+        log::info!("UL: {tx_antennas} transmit antennas (multi-port SRS on its own streams)");
+    }
     let spsl = Numerology::from_scs_khz(params.ssb_scs_khz)
         .map(|n| n.samples_per_slot(params.fs))
         .unwrap_or(1) as i64;
@@ -397,7 +401,7 @@ pub fn run(
                         TxCmd::Mark(idx) => shared.committed.store(idx, Relaxed),
                         TxCmd::Reconfigure(b) => {
                             let (geom, cfg, cell_id) = *b;
-                            builder = Some(UlBuilder::new(geom, cfg, ul_center_hz, cell_id));
+                            builder = Some(UlBuilder::new(geom, cfg, ul_center_hz, cell_id).with_tx_antennas(tx_antennas));
                         }
                         TxCmd::Ul(req, clock, c, queued, ul_shift_hz) => {
                             let waited = queued.elapsed();
@@ -415,11 +419,16 @@ pub fn run(
                                     log::debug!("pusch @{}: rb {}+{} harq-ack {:?} csi1 {} bits", req.slot, grant.prb_start, grant.n_prb, uci.harq_ack, uci.csi1.len());
                                 }
                                 let built = match &pdu {
-                                    UlTtiPdu::Prach { occasion, preamble, power_dbm } => b.prach(&clock, occasion, *preamble, *power_dbm),
-                                    UlTtiPdu::Pusch { grant, tb, uci, power_dbm } => b.pusch(&clock, grant, tb, uci, *power_dbm),
-                                    UlTtiPdu::Pucch { resource, uci, power_dbm } => b.pucch(&clock, req.slot, *resource, uci, crnti, *power_dbm),
+                                    UlTtiPdu::Prach { occasion, preamble, power_dbm } => b.prach(&clock, occasion, *preamble, *power_dbm).map(|w| vec![w]),
+                                    UlTtiPdu::Pusch { grant, tb, uci, power_dbm } => b.pusch(&clock, grant, tb, uci, *power_dbm).map(|w| vec![w]),
+                                    UlTtiPdu::Pucch { resource, uci, power_dbm } => b.pucch(&clock, req.slot, *resource, uci, crnti, *power_dbm).map(|w| vec![w]),
                                     UlTtiPdu::Srs { resource_id, power_dbm } => b.srs(&clock, req.slot, *resource_id, *power_dbm),
                                 };
+                                let built: Vec<std::result::Result<crate::ul::Waveform, String>> = match built {
+                                    Ok(ws) => ws.into_iter().map(Ok).collect(),
+                                    Err(e) => vec![Err(e)],
+                                };
+                                for built in built {
                                 match built {
                                     Ok(mut w) => {
                                         if ul_shift_hz != 0.0 {
@@ -434,9 +443,10 @@ pub fn run(
                                             log::warn!("{} for slot {} is late by {} samples", w.tag, req.slot, now - w.start);
                                         }
                                         log::debug!("ul {} slot {}: start {} len {} (served {}, margin {} samples)", w.tag, req.slot, w.start, w.samples.len(), now, w.start - now);
-                                        shared.table.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(ReadyWaveform { pos: w.start, samples: w.samples, tag: w.tag }, now);
+                                        shared.table.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(ReadyWaveform { pos: w.start, samples: w.samples, tag: w.tag, antenna: w.antenna }, now);
                                     }
                                     Err(e) => log::warn!("UL build failed for slot {}: {e}", req.slot),
+                                }
                                 }
                             }
                         }

@@ -18,6 +18,9 @@ pub struct ReadyWaveform {
     pub samples: Vec<Complex32>,
     /// What this waveform is (PUSCH / ACK / SR / …) — audit-mode overlap reports only.
     pub tag: &'static str,
+    /// Transmit antenna (uplink stream) it goes out on; 0 for everything but
+    /// the other ports of a multi-port SRS.
+    pub antenna: usize,
 }
 
 /// Collects ready uplink waveforms (produced asynchronously, possibly out of order) and
@@ -98,8 +101,21 @@ impl InjectionTable {
     /// `block` (indexed from `base`), then drop waveforms that can no longer contribute to
     /// this or any later block (the base only advances). Mirrors `run()`'s `place`.
     pub fn fill(&mut self, base: i64, block: &mut [Complex32]) {
-        let end = base + block.len() as i64;
+        self.fill_antennas(base, &mut [block]);
+    }
+
+    /// [`fill`](Self::fill) for every transmit antenna at once: `blocks[a]`
+    /// receives the waveforms of antenna `a` (all blocks the same length);
+    /// a waveform for an antenna without a block is dropped. One call per
+    /// block index, so a waveform is retired only after every antenna's block
+    /// has had its samples.
+    pub fn fill_antennas(&mut self, base: i64, blocks: &mut [&mut [Complex32]]) {
+        let len = blocks.first().map_or(0, |b| b.len());
+        let end = base + len as i64;
         for (wf, placed) in &mut self.pending {
+            let Some(block) = blocks.get_mut(wf.antenna) else {
+                continue;
+            };
             for (i, &s) in wf.samples.iter().enumerate() {
                 let abs = wf.pos + i as i64;
                 if abs >= base && abs < end {
@@ -151,6 +167,7 @@ mod tests {
 
     fn wf(pos: i64, vals: &[f32]) -> ReadyWaveform {
         ReadyWaveform {
+            antenna: 0,
             pos,
             samples: vals.iter().map(|&v| Complex32::new(v, 0.0)).collect(),
             tag: "test",
@@ -203,5 +220,43 @@ mod tests {
         assert_eq!(b[3].re, 7.0);
         assert_eq!(b[0].re, 0.0);
         assert_eq!(b[2].re, 0.0);
+    }
+
+    /// Each antenna's block gets only its own waveforms; one spanning two
+    /// blocks reaches both antennas' blocks before it retires; a waveform for
+    /// an antenna without a block is dropped.
+    #[test]
+    fn fill_antennas_routes_by_antenna() {
+        let mut t = InjectionTable::new();
+        t.push(wf(2, &[1.0, 2.0, 3.0]), 0);
+        t.push(
+            ReadyWaveform {
+                antenna: 1,
+                ..wf(2, &[5.0, 6.0, 7.0])
+            },
+            0,
+        );
+        t.push(
+            ReadyWaveform {
+                antenna: 2,
+                ..wf(0, &[9.0])
+            },
+            0,
+        );
+        let re = |b: &[Complex32]| b.iter().map(|c| c.re).collect::<Vec<_>>();
+        let (mut a0, mut a1) = (vec![Complex32::default(); 4], vec![Complex32::default(); 4]);
+        t.fill_antennas(0, &mut [&mut a0, &mut a1]);
+        assert_eq!(
+            (re(&a0), re(&a1)),
+            (vec![0.0, 0.0, 1.0, 2.0], vec![0.0, 0.0, 5.0, 6.0])
+        );
+        assert_eq!(t.pending_len(), 2);
+        let (mut a0, mut a1) = (vec![Complex32::default(); 4], vec![Complex32::default(); 4]);
+        t.fill_antennas(4, &mut [&mut a0, &mut a1]);
+        assert_eq!(
+            (re(&a0), re(&a1)),
+            (vec![3.0, 0.0, 0.0, 0.0], vec![7.0, 0.0, 0.0, 0.0])
+        );
+        assert_eq!(t.pending_len(), 0);
     }
 }
