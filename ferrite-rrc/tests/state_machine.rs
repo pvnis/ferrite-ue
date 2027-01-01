@@ -572,6 +572,16 @@ fn sr_failure_releases_pucch_and_srs() {
     ue.on_dl_ccch(&hex(RRC_SETUP_HEX));
     let (phy0, mac0) = reconfigured(&ue.take_events()).pop().unwrap();
     assert!(!phy0.pucch.resources.is_empty() && !mac0.sr.is_empty());
+    // OCUDU's set_ul_mimo: codebook PUSCH, maxRank 1, non-coherent, over the
+    // one-port SRS of the codebook set (the UE advertised no SRS ports).
+    assert_eq!(
+        phy0.pusch.codebook,
+        Some(ferrite_fapi::config::PuschCodebook {
+            max_rank: 1,
+            subset: ferrite_fapi::config::CodebookSubset::NonCoherent,
+        })
+    );
+    assert_eq!((phy0.pusch.srs_ports, phy0.pusch.srs_resources), (1, 1));
 
     // TS 38.321 §5.4.4: MAC asks RRC to release PUCCH and SRS.
     ue.on_mac(MacNotification::SrFailure);

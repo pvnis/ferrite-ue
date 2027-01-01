@@ -408,6 +408,30 @@ pub struct PuschConfig {
     pub uci_scaling: u8,
     /// `frequencyHopping` configured (affects the DCI 0_1 size).
     pub frequency_hopping: bool,
+    /// `txConfig = codebook` with its `maxRank` / `codebookSubset`; `None`
+    /// when absent (single-port PUSCH).
+    pub codebook: Option<PuschCodebook>,
+    /// Antenna ports of the SRS resource(s) in the `usage = codebook` set: the
+    /// PUSCH antenna ports (TS 38.214 §6.1.1.1); 1 without one.
+    pub srs_ports: u8,
+    /// SRS resources in that set (the SRI field width); 1 without one.
+    pub srs_resources: u8,
+}
+
+/// Codebook-based PUSCH (`txConfig = codebook`, TS 38.214 §6.1.1.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PuschCodebook {
+    /// `maxRank` (1..4).
+    pub max_rank: u8,
+    pub subset: CodebookSubset,
+}
+
+/// `codebookSubset` (PUSCH-Config): which TPMIs the gNB may indicate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodebookSubset {
+    FullyAndPartialAndNonCoherent,
+    PartialAndNonCoherent,
+    NonCoherent,
 }
 
 /// `DMRS-UplinkConfig.transformPrecodingEnabled`.

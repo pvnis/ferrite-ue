@@ -950,6 +950,25 @@ pub fn apply_cell_group_bwp(
             };
         }
         phy.pusch.frequency_hopping = p.frequency_hopping_intra_slot.is_some();
+        phy.pusch.codebook = match p.tx_config_codebook {
+            Some(true) => Some(PuschCodebook {
+                max_rank: p.max_rank.unwrap_or(1).max(1),
+                subset: match p.codebook_subset {
+                    Some(cg::CodebookSubset::FullyAndPartialAndNonCoherent) => {
+                        CodebookSubset::FullyAndPartialAndNonCoherent
+                    }
+                    Some(cg::CodebookSubset::PartialAndNonCoherent) => {
+                        CodebookSubset::PartialAndNonCoherent
+                    }
+                    _ => CodebookSubset::NonCoherent,
+                },
+            }),
+            Some(false) => {
+                log::warn!("non-codebook PUSCH configured: not supported, sent as one port");
+                None
+            }
+            None => None,
+        };
         if let Some(u) = p.uci_on_pusch.as_ref().and_then(|s| s.setup()) {
             phy.pusch.uci_scaling = u.scaling;
             phy.pusch.beta_offsets = match u.beta_offsets {
@@ -1172,6 +1191,24 @@ pub fn apply_cell_group_bwp(
             };
             phy.srs.retain(|x| x.id != cfg.id);
             phy.srs.push(cfg);
+        }
+        // The `usage = codebook` set fixes the PUSCH antenna ports (the
+        // ports of its resources, TS 38.214 §6.1.1.1) and the SRI width.
+        if let Some(set) = s
+            .srs_resource_set_to_add_mod_list
+            .iter()
+            .find(|set| set.usage == cg::SrsUsage::Codebook)
+        {
+            phy.pusch.srs_resources = u8::try_from(set.srs_resource_id_list.len())
+                .unwrap_or(1)
+                .max(1);
+            phy.pusch.srs_ports = phy
+                .srs
+                .iter()
+                .filter(|r| set.srs_resource_id_list.contains(&r.id))
+                .map(|r| r.params.ports() as u8)
+                .max()
+                .unwrap_or(1);
         }
     }
     mac.srs_occasions = phy
@@ -1612,9 +1649,15 @@ pub fn encode_reconfiguration_complete(tid: u8) -> Vec<u8> {
 }
 
 /// `UECapabilityInformation` with the `UE-NR-Capability` of this UE:
-/// `bands`, 256-QAM both ways, DRX, and `pdsch_max_layers` PDSCH layers
-/// (feature sets; 1 leaves them out).
-pub fn encode_ue_capability_information(tid: u8, bands: &[u16], pdsch_max_layers: u8) -> Vec<u8> {
+/// `bands`, 256-QAM both ways, DRX, `pdsch_max_layers` PDSCH layers and
+/// `srs_tx_ports` SRS ports per resource (feature sets; both 1 leaves them
+/// out).
+pub fn encode_ue_capability_information(
+    tid: u8,
+    bands: &[u16],
+    pdsch_max_layers: u8,
+    srs_tx_ports: u8,
+) -> Vec<u8> {
     let bands: Vec<u16> = if bands.is_empty() {
         vec![78]
     } else {
@@ -1628,6 +1671,7 @@ pub fn encode_ue_capability_information(tid: u8, bands: &[u16], pdsch_max_layers
         pusch_256qam: true,
         drx: true,
         pdsch_max_layers,
+        srs_tx_ports,
     }
     .encode();
     rrc::UlDcchMessage::UeCapabilityInformation(rrc::UeCapabilityInformation {

@@ -2,7 +2,9 @@
 //! PHY configuration (TDRA tables, k1 list, BWP sizes, DMRS/MCS config).
 
 use crate::config::{McsTableSel, PhyConfig, SearchSpaceKind, TddConfig, TdraRow};
-use crate::fapi::{Dci, DlGrant, Mcs, RarUlGrant, TimeAlloc, TransformPrecoding, UlGrant};
+use crate::fapi::{
+    Dci, DlGrant, Mcs, PuschPrecoding, RarUlGrant, TimeAlloc, TransformPrecoding, UlGrant,
+};
 use ferrite_common::{Rnti, RntiKind, SlotPoint};
 use ferrite_phy::coding::dci::{self as dci, DciSizeConfig, DciSizes, HarqAckCodebook};
 use ferrite_phy::dmrs::{self, MappingType};
@@ -13,6 +15,9 @@ use ferrite_phy::pdsch_params;
 #[derive(Clone, Debug)]
 pub struct DciResolver {
     pub sizes: DciSizes,
+    /// PUSCH antenna ports whose DCI 0_1 precoding field is a rank-1 TPMI
+    /// (codebook, 2 or 4 SRS ports, `maxRank = 1`); `None` = one port.
+    pub pusch_precoding_ports: Option<u8>,
     pub coreset0_rb: Option<usize>,
     pub coreset0_first_crb: usize,
     pub dl_bwp_rb: usize,
@@ -109,9 +114,41 @@ impl DciResolver {
         sc.dynamic_beta_offsets = false;
         sc.dl_harq_bits = 4;
         sc.ul_harq_bits = 4;
+        let srs_ports = cfg.pusch.srs_ports.max(1);
+        if let Some(cb) = cfg.pusch.codebook {
+            sc.pusch_tx_scheme = Some(dci::PuschTxScheme::Codebook {
+                nof_srs_ports: srs_ports,
+                max_rank: cb.max_rank,
+                subset: match cb.subset {
+                    crate::config::CodebookSubset::FullyAndPartialAndNonCoherent => {
+                        dci::CodebookSubset::FullyAndPartialAndNonCoherent
+                    }
+                    crate::config::CodebookSubset::PartialAndNonCoherent => {
+                        dci::CodebookSubset::PartialAndNonCoherent
+                    }
+                    crate::config::CodebookSubset::NonCoherent => dci::CodebookSubset::NonCoherent,
+                },
+            });
+            sc.nof_srs_resources = usize::from(cfg.pusch.srs_resources.max(1));
+        }
+        // TS 38.212 Tables 7.3.1.1.2-3 / -5: with maxRank = 1 the precoding
+        // field is the TPMI itself. Higher ranks index (layers, TPMI) rows the
+        // UE never asks for (it advertises one PUSCH layer).
+        let pusch_precoding_ports = match cfg.pusch.codebook {
+            Some(cb) if srs_ports > 1 && cb.max_rank == 1 => Some(srs_ports),
+            Some(cb) if srs_ports > 1 => {
+                log::warn!(
+                    "PUSCH maxRank {} with {srs_ports} ports: only rank 1 is supported, sent unprecoded",
+                    cb.max_rank
+                );
+                None
+            }
+            _ => None,
+        };
         let sizes = dci::dci_sizes(&sc);
         Self {
             sizes,
+            pusch_precoding_ports,
             coreset0_rb,
             coreset0_first_crb: coreset0.map_or(0, |c| c.start_crb as usize),
             dl_bwp_rb: cfg.dl_bwp.n_rb as usize,
@@ -498,6 +535,7 @@ impl DciResolver {
             dmrs_add_pos: 2,
             freq_hopping: d.frequency_hopping,
             transform_precoding: self.msg3_tp,
+            precoding: None,
         }))
     }
 
@@ -631,6 +669,7 @@ impl DciResolver {
             dmrs_add_pos: 2,
             freq_hopping: g.freq_hopping,
             transform_precoding: self.msg3_tp,
+            precoding: None,
         })
     }
 
@@ -689,6 +728,10 @@ impl DciResolver {
             dmrs_add_pos: self.ul_dmrs_add_pos,
             freq_hopping: d.frequency_hopping.unwrap_or(false),
             transform_precoding: self.ded_tp,
+            precoding: self
+                .pusch_precoding_ports
+                .zip(d.precoding_info)
+                .map(|(ports, tpmi)| PuschPrecoding { ports, tpmi }),
         }))
     }
 }
@@ -1419,6 +1462,23 @@ mod tests {
         ports: u32,
         ul_sch: u32,
     ) -> Vec<u8> {
+        dci_0_1_tpmi(r, riv, tdra, mcs, ndi, rv, harq, dai, 0, ports, ul_sch)
+    }
+
+    /// [`dci_0_1`] with a precoding-information value.
+    fn dci_0_1_tpmi(
+        r: &DciResolver,
+        riv: u32,
+        tdra: u32,
+        mcs: u32,
+        ndi: u32,
+        rv: u32,
+        harq: u32,
+        dai: u32,
+        tpmi: u32,
+        ports: u32,
+        ul_sch: u32,
+    ) -> Vec<u8> {
         let s = r.sizes.f0_1.as_ref().expect("0_1 size");
         let mut b = Bits::new();
         b.put(0, 1)
@@ -1436,7 +1496,7 @@ mod tests {
             .put(0, s.second_dai)
             .put(0, 2);
         b.put(0, s.srs_resource_indicator)
-            .put(0, s.precoding_info)
+            .put(tpmi, s.precoding_info)
             .put(ports, s.antenna_ports)
             .put(0, s.srs_request)
             .put(0, s.csi_request)
@@ -1505,6 +1565,61 @@ mod tests {
         ));
         assert_eq!((g.mcs.qm, g.mcs.r_x1024), (1, Some(314)));
         assert_eq!(g.transform_precoding.map(|t| t.pi2_bpsk), Some(true));
+    }
+
+    /// Codebook PUSCH over a multi-port SRS: the precoding field is 2 bits
+    /// (4 ports) or 1 bit (2 ports) for non-coherent maxRank 1 (TS 38.212
+    /// Tables 7.3.1.1.2-3 / -5) and its value, the TPMI, reaches the grant;
+    /// maxRank 2 or a single port leaves the grant unprecoded.
+    #[test]
+    fn dci_0_1_codebook_tpmi() {
+        use crate::config::{CodebookSubset, PuschCodebook};
+        let riv = riv_encode(2, 8, N_RB);
+        let cfg = |ports, max_rank| {
+            let mut c = dedicated_cfg();
+            c.pusch.codebook = Some(PuschCodebook {
+                max_rank,
+                subset: CodebookSubset::NonCoherent,
+            });
+            c.pusch.srs_ports = ports;
+            c.pusch.srs_resources = 1;
+            c
+        };
+        let base = DciResolver::new(&dedicated_cfg(), true);
+        let base_total = base.sizes.f0_1.as_ref().expect("0_1").total;
+        let r = DciResolver::new(&cfg(4, 1), true);
+        let s = r.sizes.f0_1.as_ref().expect("0_1 size");
+        assert_eq!((s.precoding_info, s.srs_resource_indicator), (2, 0));
+        assert_eq!(r.pusch_precoding_ports, Some(4));
+        let g = ul(r.resolve_0_1(
+            &dci_0_1_tpmi(&r, riv, 1, 12, 1, 0, 9, 1, 3, 0, 1),
+            Rnti(0x4601),
+            slot(50),
+        ));
+        assert_eq!(g.precoding, Some(PuschPrecoding { ports: 4, tpmi: 3 }));
+        assert_eq!(
+            (g.prb_start, g.n_prb, g.harq_id),
+            (2, 8, 9),
+            "fields after it line up"
+        );
+        let r2 = DciResolver::new(&cfg(2, 1), true);
+        assert_eq!(r2.sizes.f0_1.as_ref().expect("0_1").precoding_info, 1);
+        let g = ul(r2.resolve_0_1(
+            &dci_0_1_tpmi(&r2, riv, 1, 12, 1, 0, 9, 1, 1, 0, 1),
+            Rnti(0x4601),
+            slot(50),
+        ));
+        assert_eq!(g.precoding, Some(PuschPrecoding { ports: 2, tpmi: 1 }));
+        // maxRank 2: the field is sized (Table 7.3.1.1.2-2: 4 bits) but not
+        // read as a rank-1 TPMI.
+        let r = DciResolver::new(&cfg(4, 2), true);
+        assert_eq!(r.sizes.f0_1.as_ref().expect("0_1").precoding_info, 4);
+        assert_eq!(r.pusch_precoding_ports, None);
+        // One SRS port: no field, the 0_1 size of the default configuration.
+        let r = DciResolver::new(&cfg(1, 1), true);
+        let s = r.sizes.f0_1.as_ref().expect("0_1");
+        assert_eq!((s.precoding_info, s.total), (0, base_total));
+        assert_eq!(r.pusch_precoding_ports, None);
     }
 
     /// T1's pattern: 5 ms = 10 slots, 6 DL, special (8 DL symbols), 3 UL.

@@ -2254,6 +2254,11 @@ pub struct UeNrCapability {
     /// that point at them: a gNB reads the PDSCH layer limit from there
     /// (OCUDU's `decode_pdsch_max_rank`) and schedules one layer without it.
     pub pdsch_max_layers: u8,
+    /// `maxNumberSRS-Ports-PerResource` (2 or 4; 1 = not advertised) in each
+    /// `FeatureSetUplink.supportedSRS-Resources`. OCUDU configures that many
+    /// SRS ports and codebook PUSCH over them (`set_ul_mimo`). Above 1 the
+    /// feature sets are sent as for the PDSCH layers.
+    pub srs_tx_ports: u8,
 }
 
 impl UeNrCapability {
@@ -2265,7 +2270,7 @@ impl UeNrCapability {
         // fdd-Add-UE-NR-Capabilities, tdd-Add-UE-NR-Capabilities, fr1-Add-UE-NR-Capabilities,
         // fr2-Add-UE-NR-Capabilities, featureSets, featureSetCombinations,
         // lateNonCriticalExtension, nonCriticalExtension), no extension marker.
-        let feature_sets = self.pdsch_max_layers > 1;
+        let feature_sets = self.pdsch_max_layers > 1 || self.srs_tx_ports > 1;
         let mut opts = [false; 11];
         opts[1] = self.drx; // mac-Parameters
         opts[7] = feature_sets; // featureSets
@@ -2370,17 +2375,36 @@ impl UeNrCapability {
         // OPTIONAL, maxNumberMIMO-LayersPDSCH ENUMERATED { twoLayers, fourLayers,
         // eightLayers } OPTIONAL, supportedModulationOrderDL OPTIONAL }.
         let layers = if self.pdsch_max_layers >= 4 { 1 } else { 0 };
+        let mimo = self.pdsch_max_layers > 1;
         w.seq_of(&FEATURE_SET_SCS, 1, 1024, |w, &(_, scs, bw)| {
-            w.opt_bits(&[false, true, false]);
+            w.opt_bits(&[false, mimo, false]);
             w.enu(scs, 8);
             w.bits(0, 1);
             w.enu(bw, 11);
-            w.enu(layers, 3);
+            if mimo {
+                w.enu(layers, 3);
+            }
         });
-        // FeatureSetUplink ::= SEQUENCE { featureSetListPerUplinkCC, 11 OPTIONALs }.
+        // FeatureSetUplink ::= SEQUENCE { featureSetListPerUplinkCC, 11
+        // OPTIONALs, the 6th supportedSRS-Resources }.
+        let srs = self.srs_tx_ports > 1;
+        let srs_ports = if self.srs_tx_ports >= 4 { 2 } else { 1 };
         w.seq_of(&FEATURE_SET_SCS, 1, 1024, |w, &(id, _, _)| {
-            w.opt_bits(&[false; 11]);
+            let mut o = [false; 11];
+            o[5] = srs;
+            w.opt_bits(&o);
             w.seq_of(&[id], 1, 32, |w, &id| w.uint(id, 1, 1024));
+            if srs {
+                // SRS-Resources ::= SEQUENCE { maxNumberAperiodicSRS-PerBWP
+                // ENUMERATED {n1, n2, n4, n8, n16}, …-PerSlot INTEGER (1..6),
+                // the same for periodic and semi-persistent,
+                // maxNumberSRS-Ports-PerResource ENUMERATED {n1, n2, n4} }.
+                for _ in 0..3 {
+                    w.enu(0, 5);
+                    w.uint(1, 1, 6);
+                }
+                w.enu(srs_ports, 3);
+            }
         });
         // FeatureSetUplinkPerCC ::= SEQUENCE { supportedSubcarrierSpacingUL,
         // supportedBandwidthUL, 4 OPTIONALs }.
@@ -2454,6 +2478,7 @@ impl UeNrCapability {
             pusch_256qam: false,
             drx,
             pdsch_max_layers: 1,
+            srs_tx_ports: 1,
         })
     }
 }
@@ -2530,6 +2555,7 @@ mod tests {
             pusch_256qam: false,
             drx: false,
             pdsch_max_layers: 1,
+            srs_tx_ports: 1,
         };
         let bytes = cap.encode();
         assert_eq!(bytes, vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0x9a]);
@@ -2541,6 +2567,7 @@ mod tests {
             pusch_256qam: false,
             drx: false,
             pdsch_max_layers: 1,
+            srs_tx_ports: 1,
         };
         assert_eq!(UeNrCapability::decode(&multi.encode()).unwrap(), multi);
         // mac-Parameters with long + short DRX: 2 + 1 + 6 extra bits after PDCP-Parameters.
@@ -2574,16 +2601,36 @@ mod tests {
     /// to `pdsch_max_rank` 4 (or 2) on every listed band.
     #[test]
     fn ue_nr_capability_with_mimo_layers_matches_ocudu() {
-        let cap = |bands: Vec<u16>, layers| UeNrCapability {
+        let cap_srs = |bands: Vec<u16>, layers, srs_tx_ports| UeNrCapability {
             access_stratum_release: AccessStratumRelease::Rel15,
             supported_band_list_nr: bands,
             pdsch_256qam_fr1: true,
             pusch_256qam: true,
             drx: true,
             pdsch_max_layers: layers,
+            srs_tx_ports,
         };
+        let cap = |bands: Vec<u16>, layers| cap_srs(bands, layers, 1);
         let hex = |c: UeNrCapability| ferrite_common::hex(&c.encode()).replace(' ', "");
         assert_eq!(hex(cap(vec![78], 1)), "400000000460840000020268");
+        // With supportedSRS-Resources: OCUDU decodes nof_srs_tx_ports 4 / 2
+        // (and keeps pdsch_max_rank at 1 without maxNumberMIMO-LayersPDSCH).
+        assert_eq!(
+            hex(cap_srs(vec![78], 1, 4)),
+            "418000000460848000020268080104d000f00400000000000000010040382a004100000000020400004000080100702a00000600400c010020"
+        );
+        assert_eq!(
+            hex(cap_srs(vec![78], 1, 2)),
+            "418000000460848000020268080104d000f00400000000000000010040382a004100000000010400004000040100702a00000600400c010020"
+        );
+        assert_eq!(
+            hex(cap_srs(vec![78], 4, 4)),
+            "418000000460848000020268080104d000f004000000000000000100503a8a9004100000000020400004000080100702a00000600400c01002"
+        );
+        assert_eq!(
+            hex(cap_srs(vec![78, 48], 2, 2)),
+            "4180000004608480100202680100bc080082680000205e001e008000000000000000200a071150008200000000020800008000080200e05400000c008018020040"
+        );
         assert_eq!(
             hex(cap(vec![78], 4)),
             "418000000460848000020268080104d000f004000000000000000100503a8a900400000000000040100702a00000600400c01002"

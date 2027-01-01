@@ -179,6 +179,7 @@ fn ul_grant(rnti: u16, kind: RntiKind, pusch_slot: SlotPoint, harq_id: u8, ndi: 
         dmrs_add_pos: 2,
         freq_hopping: false,
         transform_precoding: None,
+        precoding: None,
     }
 }
 

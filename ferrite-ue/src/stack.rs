@@ -186,9 +186,21 @@ impl Stack {
             },
             _ => 1,
         };
+        // SRS ports per resource: one per uplink stream (ZMQ endpoint), the
+        // 2 or 4 of a multi-port SRS; OCUDU follows it with rank-1 codebook
+        // PUSCH over those ports.
+        let srs_tx_ports = match &cfg.radio {
+            crate::config::RadioConfig::Zmq { rx, .. } => match rx.len() {
+                0 | 1 => 1,
+                2 | 3 => 2,
+                _ => 4,
+            },
+            _ => 1,
+        };
         let rrc = RrcUe::new(RrcConfig {
             bands: vec![cfg.band],
             pdsch_max_layers,
+            srs_tx_ports,
             tx_lead_slots: cfg.tx_lead,
             ..RrcConfig::default()
         });
